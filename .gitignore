@@ -1,0 +1,15 @@
+# Build output
+build/
+*.o
+*.obj
+
+# Test binaries compiled from tests/*.c
+tests/bin/
+
+# Editor / OS cruft
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

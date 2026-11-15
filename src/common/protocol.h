@@ -1,0 +1,107 @@
+#ifndef PROTOCOL_H
+#define PROTOCOL_H
+
+#include<stdint.h>
+
+#define DEFAULT_DISCOVERY_PORT 9999   // UDP discovery port default      
+#define DISCOVERY_TIMEOUT_SEC  2      // wait per discovery attempt      
+#define DISCOVERY_RETRIES      3      // discovery attempts before fallback
+
+#define QUEUE_CAPACITY         1024    /* bounded job queue capacity (4A) */
+
+#define MAX_NAME               64      // usernames, tags, etc.
+#define MAX_CMD                1024    // submitted command/args
+#define MAX_MSG                (1<<20) // 1 MiB max single framed message 
+
+// job states
+typedef enum {
+    JOB_QUEUED = 0,       // waiting for a worker with free resources        
+    JOB_RUNNING,          // executing on a worker                           
+    JOB_COMPLETED,        // exit code 0                                     
+    JOB_FAILED,           // non-zero exit, signal, timeout, etc.            
+    JOB_CANCELLED,        // cancelled by user or failed dependency          
+    JOB_WAITING,          // blocked on dependencies                   
+    JOB_LOST,             // was RUNNING on a now-DEAD worker 
+    JOB_FAILED_PERMANENT  // exceeded retry limit                            
+} osn_job_state_t;
+
+// worker states
+typedef enum {
+    WORKER_ALIVE = 0,     // healthy, eligible for new jobs                  
+    WORKER_SUSPECTED,     // missed heartbeat(s); no new jobs                
+    WORKER_DEAD,          // 3 misses; jobs rescued                          
+    WORKER_DRAINING       // finishing jobs then exiting                
+} osn_worker_state_t;
+
+typedef enum {
+    SCHED_FIFO = 0,
+    SCHED_PRIORITY
+} osn_sched_algo_t;
+
+// Framing: every TCP message is [uint32_t length][uint32_t type][payload of `length` bytes]
+typedef enum {
+    // discovery 
+    MSG_DISCOVER_REQ      = 1,   // worker/client -> scheduler (broadcast)   
+    MSG_DISCOVER_RESP     = 2,   // scheduler -> requester: "ip:port"        
+
+    // session setup
+    MSG_CLIENT_LOGIN      = 10,  // client -> scheduler: username            
+    MSG_WORKER_REGISTER   = 11,  // worker -> scheduler: cores/ram/gpu       
+    MSG_WORKER_REGISTERED = 12,  // scheduler -> worker: assigned worker id  
+
+    //client commands 
+    MSG_SUBMIT            = 20,  // client -> scheduler
+    MSG_SUBMIT_ACK        = 21,  // scheduler -> client: job id (or QUEUE_FULL) 
+    MSG_STATUS_REQ        = 22,  // client -> scheduler: job id              
+    MSG_STATUS_RESP       = 23,  // scheduler -> client                      
+    MSG_NODES_REQ         = 24,  // client -> scheduler                      
+    MSG_NODES_RESP        = 25,  // scheduler -> client                      
+    MSG_LOGS_REQ          = 26,  // client -> scheduler: job id [follow]     
+    MSG_LOGS_CHUNK        = 27,  // scheduler -> client: output bytes        
+    MSG_LOGS_END          = 28,  // scheduler -> client: footer/end of logs  
+    MSG_CANCEL            = 29,  // client -> scheduler: job id     
+
+    // scheduler <-> worker
+    MSG_ASSIGN_JOB        = 50,  // scheduler -> worker: run this job        
+    MSG_BINARY_CHUNK      = 51,  // scheduler -> worker: file bytes
+    MSG_JOB_OUTPUT        = 52,  // worker -> scheduler: output.log bytes    
+    MSG_JOB_RESULT        = 53,  // worker -> scheduler: completed/failed    
+    MSG_HEARTBEAT         = 54,  // worker -> scheduler                
+    MSG_KILL_JOB          = 55,  // scheduler -> worker: SIGKILL a job
+
+    MSG_ERROR             = 90, 
+    MSG_OK                = 91   
+} osn_msg_type_t;
+
+
+typedef enum {
+    SUBMIT_OK = 0,        // accepted
+    SUBMIT_QUEUE_FULL,    // queue at capacity
+    SUBMIT_BAD_REQUEST    // malformed flags, unreadable binary, etc.
+} osn_submit_result_t;
+
+static inline const char *osn_job_state_name(osn_job_state_t s) {
+    switch (s) {
+        case JOB_QUEUED:           return "QUEUED";
+        case JOB_RUNNING:          return "RUNNING";
+        case JOB_COMPLETED:        return "COMPLETED";
+        case JOB_FAILED:           return "FAILED";
+        case JOB_CANCELLED:        return "CANCELLED";
+        case JOB_WAITING:          return "WAITING";
+        case JOB_LOST:             return "LOST";
+        case JOB_FAILED_PERMANENT: return "FAILED_PERMANENT";
+        default:                   return "UNKNOWN";
+    }
+}
+
+static inline const char *osn_worker_state_name(osn_worker_state_t s) {
+    switch (s) {
+        case WORKER_ALIVE:     return "ALIVE";
+        case WORKER_SUSPECTED: return "SUSPECTED";
+        case WORKER_DEAD:      return "DEAD";
+        case WORKER_DRAINING:  return "DRAINING";
+        default:               return "UNKNOWN";
+    }
+}
+
+#endif
