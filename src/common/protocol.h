@@ -80,6 +80,11 @@ typedef enum {
     SUBMIT_BAD_REQUEST    // malformed flags, unreadable binary, etc.
 } osn_submit_result_t;
 
+typedef enum {
+    RESULT_COMPLETED = 0,
+    RESULT_FAILED             
+} osn_job_result_t;
+
 static inline const char *osn_job_state_name(osn_job_state_t s) {
     switch (s) {
         case JOB_QUEUED:           return "QUEUED";
