@@ -8,8 +8,18 @@
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <pthread.h>
+#include "job_queue.h"
+
+
+
+static struct Queue job_queue;
+
 
 void *handle_client(void *arg) {
+    pthread_detach(pthread_self());
+
+
+
     int client_fd = *(int *)arg;
     free(arg); // Free the allocated memory for the file descriptor
 
@@ -19,7 +29,42 @@ void *handle_client(void *arg) {
     log_line("SCHEDULER", "Accepted connection on fd %d", client_fd);
 
     // Simulate some work with the client
-    sleep(1);
+    while(1)
+    {
+         
+        char buffer[512];
+        size_t total_received = 0;
+        while(total_received < sizeof(struct Job)) {
+            ssize_t bytes_received = recv(client_fd, buffer + total_received, sizeof(struct Job) - total_received, 0);
+            if (bytes_received == 0) {
+                log_line("SCHEDULER", "Client on fd %d closed the connection", client_fd);
+                close(client_fd);
+                return NULL;
+            }
+            if (bytes_received < 0) {
+                log_line("SCHEDULER", "recv() failed or connection closed: %s", strerror(errno));
+                close(client_fd);
+                pthread_detach(pthread_self());
+                return NULL;
+            }
+            total_received += bytes_received;
+        }
+
+        struct Job *job = (struct Job *)malloc(sizeof(struct Job));
+        job->job_id = ((struct Job *)buffer)->job_id;
+        strncpy(job->job_data, ((struct Job *)buffer)->job_data, sizeof(job->job_data) - 1);
+        job->job_data[sizeof(job->job_data) - 1] = '\0'; // Ensure null-termination
+        
+        log_line("SCHEDULER", "Received job with ID %d and data: %s", job->job_id, job->job_data);
+
+        if(enqueue(&job_queue, job) == 0) {
+            log_line("SCHEDULER", "Job with ID %d added to the queue", job->job_id);
+        } else {
+            free(job); // Free the job if it couldn't be added to the queue 
+            log_line("SCHEDULER", "Queue is full. Job with ID %d could not be added", job->job_id);
+        }
+        
+    }
 
     log_line("SCHEDULER", "Closing connection on fd %d", client_fd);
     close(client_fd);
@@ -27,50 +72,66 @@ void *handle_client(void *arg) {
     return NULL;
 }
 
+void *server_discovery(void *arg) {
+    (void)arg;
 
-
-void *server_discovery(void *arg)
-{
-    arg = arg; // Unused parameter
     int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-
     if (udp_fd < 0) {
-        log_line("SCHEDULER", "socket() failed: %s", strerror(errno));
+        log_line("SCHEDULER", "UDP socket() failed: %s", strerror(errno));
         return NULL;
     }
 
-    setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int));
+    int opt = 1;
+    setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    int broadacast = 1;
-    if (setsockopt(udp_fd, SOL_SOCKET, SO_BROADCAST, &broadacast, sizeof(broadacast)) < 0) {
-        log_line("SCHEDULER", "setsockopt() failed: %s", strerror(errno));
+    struct sockaddr_in udp_addr;
+    memset(&udp_addr, 0, sizeof(udp_addr));
+    udp_addr.sin_family = AF_INET;
+    udp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    udp_addr.sin_port = htons(DEFAULT_DISCOVERY_PORT);
+
+    if (bind(udp_fd, (struct sockaddr *)&udp_addr, sizeof(udp_addr)) < 0) {
+        log_line("SCHEDULER", "UDP bind() failed: %s", strerror(errno));
         close(udp_fd);
         return NULL;
     }
 
-    struct sockaddr_in udp_addr;
+    log_line("SCHEDULER", "Listening for UDP discovery requests on port %d", DEFAULT_DISCOVERY_PORT);
 
-    memset(&udp_addr, 0, sizeof(udp_addr));
-    udp_addr.sin_family = AF_INET;
-    udp_addr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    udp_addr.sin_port = htons(DEFAULT_DISCOVERY_PORT);
+    char buf[256];
+    char reply[128];
+    snprintf(reply, sizeof(reply), "DISCOVER_RESP:%d", DEFAULT_DISCOVERY_PORT);
 
-    char message[256];
-    snprintf(message, 256, "SCHEDULER HERE: %d", DEFAULT_DISCOVERY_PORT);
+    while (1) {
+        struct sockaddr_in peer_addr;
+        socklen_t peer_len = sizeof(peer_addr);
 
-    while(1)
-    {
-        if(sendto(udp_fd, message, strlen(message), 0, (struct sockaddr *)&udp_addr, sizeof(udp_addr)) < 0)
-        {
-            log_line("SCHEDULER", "sendto() failed: %s", strerror(errno));
+        ssize_t n = recvfrom(udp_fd, buf, sizeof(buf) - 1, 0,
+                             (struct sockaddr *)&peer_addr, &peer_len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            log_line("SCHEDULER", "recvfrom() failed: %s", strerror(errno));
+            continue;
         }
-        else
-        {
-            log_line("SCHEDULER", "Discovery message sent: %s", message);
+        buf[n] = '\0';
+
+        // Check if it's a valid discovery request 
+        if (strncmp(buf, "DISCOVER_REQ", 12) == 0) {
+            char peer_ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
+
+            if (sendto(udp_fd, reply, strlen(reply), 0,
+                       (struct sockaddr *)&peer_addr, peer_len) < 0) {
+                log_line("SCHEDULER", "sendto() failed: %s", strerror(errno));
+            } else {
+                log_line("SCHEDULER", "Replied to discovery from %s:%d",
+                         peer_ip, ntohs(peer_addr.sin_port));
+            }
         }
-        sleep(DISCOVERY_TIMEOUT_SEC);
     }
 
+    close(udp_fd);
+    return NULL;
 }
 
 
@@ -114,6 +175,8 @@ int main(int argc, char **argv) {
         close(fd);
         return 1;
     }
+
+    initQueue(&job_queue, QUEUE_CAPACITY);
 
     while (1) {
         struct sockaddr_in client_addr;
