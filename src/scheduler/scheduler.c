@@ -44,13 +44,17 @@ void *handle_client(void *arg) {
             if (bytes_received < 0) {
                 log_line("SCHEDULER", "recv() failed or connection closed: %s", strerror(errno));
                 close(client_fd);
-                pthread_detach(pthread_self());
                 return NULL;
             }
             total_received += bytes_received;
         }
 
         struct Job *job = (struct Job *)malloc(sizeof(struct Job));
+        if (!job) {
+            log_line("SCHEDULER", "malloc() failed");
+            close(client_fd);
+            return NULL;
+        }
         job->job_id = ((struct Job *)buffer)->job_id;
         strncpy(job->job_data, ((struct Job *)buffer)->job_data, sizeof(job->job_data) - 1);
         job->job_data[sizeof(job->job_data) - 1] = '\0'; // Ensure null-termination
@@ -60,15 +64,14 @@ void *handle_client(void *arg) {
         if(enqueue(&job_queue, job) == 0) {
             log_line("SCHEDULER", "Job with ID %d added to the queue", job->job_id);
         } else {
-            free(job); // Free the job if it couldn't be added to the queue 
             log_line("SCHEDULER", "Queue is full. Job with ID %d could not be added", job->job_id);
+            free(job); // Free the job if it couldn't be added to the queue 
         }
         
     }
 
     log_line("SCHEDULER", "Closing connection on fd %d", client_fd);
     close(client_fd);
-    pthread_detach(pthread_self()); // Detach the thread to reclaim resources when it finishes
     return NULL;
 }
 
