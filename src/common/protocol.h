@@ -6,6 +6,7 @@
 #define DEFAULT_DISCOVERY_PORT 9999   // UDP discovery port default      
 #define DISCOVERY_TIMEOUT_SEC  2      // wait per discovery attempt      
 #define DISCOVERY_RETRIES      3      // discovery attempts before fallback
+#define OUTPUT_POLL_MS         500
 
 #define QUEUE_CAPACITY         1024    /* bounded job queue capacity (4A) */
 
@@ -23,7 +24,7 @@ typedef enum {
     JOB_WAITING,          // blocked on dependencies                   
     JOB_LOST,             // was RUNNING on a now-DEAD worker 
     JOB_FAILED_PERMANENT  // exceeded retry limit                            
-} osn_job_state_t;
+} job_state_t;
 
 // worker states
 typedef enum {
@@ -31,12 +32,12 @@ typedef enum {
     WORKER_SUSPECTED,     // missed heartbeat(s); no new jobs                
     WORKER_DEAD,          // 3 misses; jobs rescued                          
     WORKER_DRAINING       // finishing jobs then exiting                
-} osn_worker_state_t;
+} worker_state_t;
 
 typedef enum {
     SCHED_FIFO = 0,
     SCHED_PRIORITY
-} osn_sched_algo_t;
+} sched_algo_t;
 
 // Framing: every TCP message is [uint32_t length][uint32_t type][payload of `length` bytes]
 typedef enum {
@@ -71,16 +72,21 @@ typedef enum {
 
     MSG_ERROR             = 90, 
     MSG_OK                = 91   
-} osn_msg_type_t;
+} msg_type_t;
 
 
 typedef enum {
     SUBMIT_OK = 0,        // accepted
     SUBMIT_QUEUE_FULL,    // queue at capacity
     SUBMIT_BAD_REQUEST    // malformed flags, unreadable binary, etc.
-} osn_submit_result_t;
+} submit_result_t;
 
-static inline const char *osn_job_state_name(osn_job_state_t s) {
+typedef enum {
+    RESULT_COMPLETED = 0,
+    RESULT_FAILED             
+} job_result_t;
+
+static inline const char *osn_job_state_name(job_state_t s) {
     switch (s) {
         case JOB_QUEUED:           return "QUEUED";
         case JOB_RUNNING:          return "RUNNING";
@@ -94,7 +100,7 @@ static inline const char *osn_job_state_name(osn_job_state_t s) {
     }
 }
 
-static inline const char *osn_worker_state_name(osn_worker_state_t s) {
+static inline const char *osn_worker_state_name(worker_state_t s) {
     switch (s) {
         case WORKER_ALIVE:     return "ALIVE";
         case WORKER_SUSPECTED: return "SUSPECTED";

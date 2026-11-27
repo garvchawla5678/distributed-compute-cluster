@@ -25,22 +25,29 @@ COMMON_OBJ := $(COMMON_SRC:src/common/%.c=$(BUILD)/common/%.o)
 
 BINS := $(BUILD)/scheduler $(BUILD)/worker $(BUILD)/client
 
+WORKER_SRC := src/worker/sysinfo.c src/worker/discovery.c src/worker/jobrun.c
+WORKER_OBJ := $(WORKER_SRC:src/worker/%.c=$(BUILD)/worker_obj/%.o)
+
 .PHONY: all clean tests dirs
 all: dirs $(BINS)
 
 dirs:
-	@mkdir -p $(BUILD)/common
+	@mkdir -p $(BUILD)/common $(BUILD)/worker_obj
 
 # Shared objects
 $(BUILD)/common/%.o: src/common/%.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
+# Worker helper objects
+$(BUILD)/worker_obj/%.o: src/worker/%.c | dirs
+	$(CC) $(CFLAGS) -Isrc/worker -c $< -o $@
+
 # Each program = its own .c + the shared objects
 $(BUILD)/scheduler: src/scheduler/scheduler.c $(COMMON_OBJ) | dirs
 	$(CC) $(CFLAGS) $< $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
-$(BUILD)/worker: src/worker/worker.c $(COMMON_OBJ) | dirs
-	$(CC) $(CFLAGS) $< $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
+$(BUILD)/worker: src/worker/worker.c $(COMMON_OBJ) $(WORKER_OBJ) | dirs
+	$(CC) $(CFLAGS) -Isrc/worker $< $(COMMON_OBJ) $(WORKER_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
 $(BUILD)/client: src/client/client.c $(COMMON_OBJ) | dirs
 	$(CC) $(CFLAGS) $< $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
@@ -53,6 +60,11 @@ tests:
 		echo "CC $$f"; \
 		$(CC) $(CSTD) $(WARN) -O2 "$$f" -o tests/bin/$$(basename $$f .c); \
 	done
+
+mock: dirs $(COMMON_OBJ)
+	@mkdir -p tests/bin
+	$(CC) $(CFLAGS) tests/tools/mock_scheduler.c $(COMMON_OBJ) \
+		-o tests/bin/mock_scheduler $(LDFLAGS) $(LDLIBS)
 
 clean:
 	rm -rf $(BUILD) tests/bin
