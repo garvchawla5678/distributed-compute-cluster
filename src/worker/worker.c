@@ -45,6 +45,7 @@ static int parse_args(int argc, char **argv, worker_cfg_t *c) {
             fprintf(stderr, "error: scheduler_ip given without a port\n");
             return -1;
         }
+
     }
 
     for (; i < argc; i++) {

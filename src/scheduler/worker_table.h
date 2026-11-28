@@ -1,0 +1,56 @@
+#ifndef WORKER_TABLE_H
+#define WORKER_TABLE_H
+
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <time.h>
+#include "../common/protocol.h"
+
+#define MAX_WORKERS 256
+
+typedef struct {
+    int in_use;
+    int ready;               /* 1 once MSG_WORKER_REGISTERED has been sent */
+    int worker_id;
+    int fd;
+    pthread_mutex_t send_mutex;
+    worker_state_t state;
+    int total_cores;
+    int free_cores;
+    uint64_t total_ram_mb;
+    uint64_t free_ram_mb;
+    int total_gpu;
+    int free_gpu;
+    int running_jobs;
+    double cpu_load;
+    int missed_heartbeats;
+    struct timespec last_heartbeat;
+} sched_worker_t;
+
+void wt_init(void);
+void wt_destroy(void);
+
+/* Find best ALIVE worker with enough free resources. Caller MUST hold g_state_mutex.
+ * Returns slot index >= 0, or -1 if none qualifies. */
+int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
+                               char *reason, size_t rsz);
+
+/* Reserve/release resources on worker slot. Caller MUST hold g_state_mutex. */
+sched_worker_t *wt_get_slot_locked(int slot_idx);
+
+/* Send MSG_ASSIGN_JOB (and MSG_BINARY_CHUNK if bin != NULL) safely using slot's send_mutex.
+ * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 on failure. */
+int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
+                size_t assign_len, uint64_t job_id,
+                const unsigned char *bin, size_t bin_len);
+
+/* Format MSG_NODES_RESP payload. Caller must NOT hold g_state_mutex.
+ * Caller must free(*out_buf). */
+int wt_format_nodes(char **out_buf, uint32_t *out_len);
+
+/* Run the worker message loop after receiving MSG_WORKER_REGISTER.
+ * Closes fd before returning. */
+void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu);
+
+#endif

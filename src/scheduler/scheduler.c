@@ -1,134 +1,156 @@
+#include "sched_state.h"
+#include "job_queue.h"
+#include "worker_table.h"
+#include "client_table.h"
 #include "../common/log.h"
+#include "../common/net.h"
 #include "../common/protocol.h"
 
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <arpa/inet.h>
-#include <pthread.h>
-#include "job_queue.h"
 
+pthread_mutex_t g_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t  g_sched_cond;
+sched_algo_t    g_sched_algo = OSN_SCHED_FIFO;
+volatile int    g_running = 1;
 
+typedef struct {
+    uint16_t sched_port;
+    uint16_t discovery_port;
+    sched_algo_t algo;
+} sched_cfg_t;
 
-static struct Queue job_queue;
-
-
-void *handle_client(void *arg) {
-    pthread_detach(pthread_self());
-
-
-
-    int client_fd = *(int *)arg;
-    free(arg); // Free the allocated memory for the file descriptor
-
-    // Handle the client connection here
-    printf("Handling client on fd %d\n", client_fd);
-    // For demonstration, we'll just log and close the connection
-    log_line("SCHEDULER", "Accepted connection on fd %d", client_fd);
-
-    // Simulate some work with the client
-    while(1)
-    {
-         
-        char buffer[512];
-        size_t total_received = 0;
-        while(total_received < sizeof(struct Job)) {
-            ssize_t bytes_received = recv(client_fd, buffer + total_received, sizeof(struct Job) - total_received, 0);
-            if (bytes_received == 0) {
-                log_line("SCHEDULER", "Client on fd %d closed the connection", client_fd);
-                close(client_fd);
-                return NULL;
-            }
-            if (bytes_received < 0) {
-                log_line("SCHEDULER", "recv() failed or connection closed: %s", strerror(errno));
-                close(client_fd);
-                return NULL;
-            }
-            total_received += bytes_received;
-        }
-
-        struct Job *job = (struct Job *)malloc(sizeof(struct Job));
-        if (!job) {
-            log_line("SCHEDULER", "malloc() failed");
-            close(client_fd);
-            return NULL;
-        }
-        job->job_id = ((struct Job *)buffer)->job_id;
-        strncpy(job->job_data, ((struct Job *)buffer)->job_data, sizeof(job->job_data) - 1);
-        job->job_data[sizeof(job->job_data) - 1] = '\0'; // Ensure null-termination
-        
-        log_line("SCHEDULER", "Received job with ID %d and data: %s", job->job_id, job->job_data);
-
-        if(enqueue(&job_queue, job) == 0) {
-            log_line("SCHEDULER", "Job with ID %d added to the queue", job->job_id);
-        } else {
-            log_line("SCHEDULER", "Queue is full. Job with ID %d could not be added", job->job_id);
-            free(job); // Free the job if it couldn't be added to the queue 
-        }
-        
-    }
-
-    log_line("SCHEDULER", "Closing connection on fd %d", client_fd);
-    close(client_fd);
-    return NULL;
+void sched_wakeup(void) {
+    pthread_mutex_lock(&g_state_mutex);
+    pthread_cond_signal(&g_sched_cond);
+    pthread_mutex_unlock(&g_state_mutex);
 }
 
-void *server_discovery(void *arg) {
-    (void)arg;
+static void usage(const char *prog) {
+    fprintf(stderr, "Usage: %s <port> <FIFO|PRIORITY> [-discovery-port <port>]\n", prog);
+}
 
-    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+static int parse_port(const char *s, uint16_t *out) {
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (!s || *s == '\0' || (end && *end != '\0') || v < 1 || v > 65535) {
+        return -1;
+    }
+    *out = (uint16_t)v;
+    return 0;
+}
+
+static int parse_args(int argc, char **argv, sched_cfg_t *cfg) {
+    if (argc < 3) return -1;
+
+    memset(cfg, 0, sizeof *cfg);
+    cfg->discovery_port = DEFAULT_DISCOVERY_PORT;
+
+    if (parse_port(argv[1], &cfg->sched_port) != 0) {
+        fprintf(stderr, "error: invalid port '%s'\n", argv[1]);
+        return -1;
+    }
+
+    if (strcmp(argv[2], "FIFO") == 0) {
+        cfg->algo = OSN_SCHED_FIFO;
+    } else if (strcmp(argv[2], "PRIORITY") == 0) {
+        cfg->algo = OSN_SCHED_PRIORITY;
+    } else {
+        fprintf(stderr, "error: scheduling algorithm must be FIFO or PRIORITY (got '%s')\n", argv[2]);
+        return -1;
+    }
+
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "-discovery-port") == 0 && i + 1 < argc) {
+            if (parse_port(argv[++i], &cfg->discovery_port) != 0) {
+                fprintf(stderr, "error: invalid discovery port '%s'\n", argv[i]);
+                return -1;
+            }
+        } else {
+            fprintf(stderr, "error: unknown/incomplete arg '%s'\n", argv[i]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
+    snprintf(out_ip, sz, "127.0.0.1");
+    int tmp = socket(AF_INET, SOCK_DGRAM, 0);
+    if (tmp < 0) return;
+
+    struct sockaddr_in dst = *peer;
+    if (dst.sin_port == 0) dst.sin_port = htons(9);
+    if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
+        struct sockaddr_in local;
+        socklen_t llen = sizeof local;
+        if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
+            inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
+        }
+    }
+    close(tmp);
+}
+
+static void *discovery_thread(void *arg) {
+    const sched_cfg_t *cfg = (const sched_cfg_t *)arg;
+
+    int udp_fd = udp_socket(cfg->discovery_port, 0);
     if (udp_fd < 0) {
-        log_line("SCHEDULER", "UDP socket() failed: %s", strerror(errno));
+        log_line("SCHEDULER", "Discovery UDP bind(%u) failed: %s",
+                 (unsigned)cfg->discovery_port, strerror(errno));
         return NULL;
     }
 
-    int opt = 1;
-    setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in udp_addr;
-    memset(&udp_addr, 0, sizeof(udp_addr));
-    udp_addr.sin_family = AF_INET;
-    udp_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    udp_addr.sin_port = htons(DEFAULT_DISCOVERY_PORT);
-
-    if (bind(udp_fd, (struct sockaddr *)&udp_addr, sizeof(udp_addr)) < 0) {
-        log_line("SCHEDULER", "UDP bind() failed: %s", strerror(errno));
-        close(udp_fd);
-        return NULL;
-    }
-
-    log_line("SCHEDULER", "Listening for UDP discovery requests on port %d", DEFAULT_DISCOVERY_PORT);
+    log_line("SCHEDULER", "Discovery responder listening on UDP port %u.",
+             (unsigned)cfg->discovery_port);
 
     char buf[256];
-    char reply[128];
-    snprintf(reply, sizeof(reply), "DISCOVER_RESP:%d", DEFAULT_DISCOVERY_PORT);
-
-    while (1) {
-        struct sockaddr_in peer_addr;
-        socklen_t peer_len = sizeof(peer_addr);
-
+    while (g_running) {
+        struct sockaddr_in peer;
+        socklen_t peer_len = sizeof peer;
         ssize_t n = recvfrom(udp_fd, buf, sizeof(buf) - 1, 0,
-                             (struct sockaddr *)&peer_addr, &peer_len);
+                             (struct sockaddr *)&peer, &peer_len);
         if (n < 0) {
             if (errno == EINTR) continue;
-            log_line("SCHEDULER", "recvfrom() failed: %s", strerror(errno));
+            log_line("SCHEDULER", "Discovery recvfrom failed: %s", strerror(errno));
             continue;
         }
         buf[n] = '\0';
 
-        // Check if it's a valid discovery request 
-        if (strncmp(buf, "DISCOVER_REQ", 12) == 0) {
+        if (strncmp(buf, "DISCOVER", 8) == 0) {
             char peer_ip[INET_ADDRSTRLEN];
-            inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
+            inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof peer_ip);
 
-            if (sendto(udp_fd, reply, strlen(reply), 0,
-                       (struct sockaddr *)&peer_addr, peer_len) < 0) {
-                log_line("SCHEDULER", "sendto() failed: %s", strerror(errno));
+            char reply[128];
+            int rlen;
+            if (strncmp(buf, "DISCOVER 1", 10) == 0) {
+                char local_ip[INET_ADDRSTRLEN];
+                determine_local_ip_for(&peer, local_ip, sizeof local_ip);
+                rlen = snprintf(reply, sizeof reply, "OSN %s %u\n",
+                                local_ip, (unsigned)cfg->sched_port);
             } else {
-                log_line("SCHEDULER", "Replied to discovery from %s:%d",
-                         peer_ip, ntohs(peer_addr.sin_port));
+                rlen = snprintf(reply, sizeof reply, "OSN %u\n",
+                                (unsigned)cfg->sched_port);
+            }
+
+            if (sendto(udp_fd, reply, (size_t)rlen, 0,
+                       (struct sockaddr *)&peer, peer_len) < 0) {
+                log_line("SCHEDULER", "Discovery sendto(%s:%u) failed: %s",
+                         peer_ip, ntohs(peer.sin_port), strerror(errno));
+            } else {
+                log_line("SCHEDULER", "Discovery reply to %s:%u -> port %u",
+                         peer_ip, ntohs(peer.sin_port), (unsigned)cfg->sched_port);
             }
         }
     }
@@ -137,82 +159,390 @@ void *server_discovery(void *arg) {
     return NULL;
 }
 
+static int read_binary_file(const char *path, unsigned char **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
 
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (uint64_t)st.st_size > (uint64_t)(MAX_MSG - 64)) {
+        close(fd);
+        return -1;
+    }
+
+    size_t sz = (size_t)st.st_size;
+    unsigned char *buf = malloc(sz ? sz : 1);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
+
+    size_t off = 0;
+    while (off < sz) {
+        ssize_t r = read(fd, buf + off, sz - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
+    }
+    close(fd);
+
+    if (off != sz) {
+        free(buf);
+        return -1;
+    }
+
+    *out_buf = buf;
+    *out_len = sz;
+    return 0;
+}
+
+typedef struct {
+    uint64_t job_id;
+    int cores;
+    uint64_t ram_mb;
+    int time_sec;
+    int prio;
+    int eff_prio;
+    int gpu;
+    int transfer;
+    char username[MAX_NAME];
+    char src_path[PATH_MAX];
+    char cmd[MAX_CMD];
+    int worker_slot;
+    int worker_id;
+    char reason[128];
+} dispatch_plan_t;
+
+static void *scheduler_loop_thread(void *arg) {
+    (void)arg;
+
+    pthread_mutex_lock(&g_state_mutex);
+    while (g_running) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+
+        /* Step 1: Order QUEUED jobs according to scheduling algorithm. */
+        jq_sort_queued_locked(g_sched_algo, now);
+
+        size_t idx = 0;
+        while (idx < jq_queued_count_locked()) {
+            uint64_t jid = jq_queued_id_at_locked(idx);
+            sched_job_t *job = jq_find_locked(jid);
+            if (!job || job->state != JOB_QUEUED) {
+                jq_remove_queued_at_locked(idx);
+                continue;
+            }
+
+            /* Step 2 & 3: Match & choose qualifying ALIVE worker. */
+            char reason[128];
+            int wslot = wt_find_best_worker_locked(job->cores, job->ram_mb,
+                                                   job->gpu, reason, sizeof reason);
+            if (wslot < 0) {
+                /* Step 4: No match. */
+                if (g_sched_algo == OSN_SCHED_FIFO) {
+                    break; /* Oldest job blocks everything behind it under FIFO. */
+                }
+                idx++; /* Under PRIORITY, move on to next job. */
+                continue;
+            }
+
+            sched_worker_t *w = wt_get_slot_locked(wslot);
+            if (!w) {
+                idx++;
+                continue;
+            }
+
+            /* Atomically reserve worker resources and transition job to RUNNING. */
+            w->free_cores -= job->cores;
+            w->free_ram_mb -= job->ram_mb;
+            w->free_gpu -= job->gpu;
+            w->running_jobs++;
+
+            jq_remove_queued_at_locked(idx);
+            job->state = JOB_RUNNING;
+            job->worker_id = w->worker_id;
+
+            dispatch_plan_t plan;
+            memset(&plan, 0, sizeof plan);
+            plan.job_id = job->job_id;
+            plan.cores = job->cores;
+            plan.ram_mb = job->ram_mb;
+            plan.time_sec = job->time_sec;
+            plan.prio = job->prio;
+            plan.eff_prio = jq_effective_prio(job, now);
+            plan.gpu = job->gpu;
+            plan.transfer = job->transfer;
+            snprintf(plan.username, sizeof plan.username, "%s", job->username);
+            snprintf(plan.src_path, sizeof plan.src_path, "%s", job->src_path);
+            snprintf(plan.cmd, sizeof plan.cmd, "%s", job->cmd);
+            plan.worker_slot = wslot;
+            plan.worker_id = w->worker_id;
+            snprintf(plan.reason, sizeof plan.reason, "%s", reason);
+
+            /* Release g_state_mutex before disk/network I/O so status/nodes never block. */
+            pthread_mutex_unlock(&g_state_mutex);
+
+            unsigned char *bin = NULL;
+            size_t bin_len = 0;
+            if (plan.transfer) {
+                if (read_binary_file(plan.src_path, &bin, &bin_len) != 0) {
+                    pthread_mutex_lock(&g_state_mutex);
+                    sched_job_t *j2 = jq_find_locked(plan.job_id);
+                    sched_worker_t *w2 = wt_get_slot_locked(plan.worker_slot);
+                    if (w2 && w2->worker_id == plan.worker_id && w2->state != WORKER_DEAD) {
+                        w2->free_cores += plan.cores;
+                        w2->free_ram_mb += plan.ram_mb;
+                        w2->free_gpu += plan.gpu;
+                        if (w2->running_jobs > 0) w2->running_jobs--;
+                    }
+                    if (j2 && j2->state == JOB_RUNNING && j2->worker_id == plan.worker_id) {
+                        j2->state = JOB_FAILED;
+                        j2->worker_id = -1;
+                        snprintf(j2->diagnosis, sizeof j2->diagnosis,
+                                 "Scheduler could not read binary '%.180s'", plan.src_path);
+                    }
+                    pthread_mutex_unlock(&g_state_mutex);
+
+                    log_line("SCHEDULER", "Job %llu RUNNING -> FAILED (unreadable binary '%s')",
+                             (unsigned long long)plan.job_id, plan.src_path);
+                    char ev[256];
+                    snprintf(ev, sizeof ev,
+                             "[Event] Job %llu FAILED. Reason: Could not read binary.\n",
+                             (unsigned long long)plan.job_id);
+                    ct_send_event(plan.username, ev);
+
+                    pthread_mutex_lock(&g_state_mutex);
+                    idx = 0;
+                    continue;
+                }
+            }
+
+            if (g_sched_algo == OSN_SCHED_PRIORITY) {
+                log_line("SCHEDULER", "Job %llu (prio %d, eff %d) -> Worker %d (chosen: %s)",
+                         (unsigned long long)plan.job_id, plan.prio, plan.eff_prio,
+                         plan.worker_id, plan.reason);
+            } else {
+                log_line("SCHEDULER", "Job %llu -> Worker %d (chosen: %s)",
+                         (unsigned long long)plan.job_id, plan.worker_id, plan.reason);
+            }
+            log_line("SCHEDULER", "Job %llu QUEUED -> RUNNING on Worker %d",
+                     (unsigned long long)plan.job_id, plan.worker_id);
+
+            /* Push RUNNING event before sending MSG_ASSIGN_JOB so it never arrives after COMPLETED. */
+            char run_ev[128];
+            snprintf(run_ev, sizeof run_ev,
+                     "[Event] Job %llu RUNNING on Worker %d.\n",
+                     (unsigned long long)plan.job_id, plan.worker_id);
+            ct_send_event(plan.username, run_ev);
+
+            char assign[MAX_CMD + 128];
+            int an = snprintf(assign, sizeof assign,
+                              "%llu %d %llu %d %d %d %d\n%s\n",
+                              (unsigned long long)plan.job_id,
+                              plan.cores,
+                              (unsigned long long)plan.ram_mb,
+                              plan.time_sec,
+                              plan.prio,
+                              plan.gpu,
+                              plan.transfer,
+                              plan.cmd);
+
+            int send_rc = -1;
+            if (an > 0 && (size_t)an < sizeof assign) {
+                send_rc = wt_send_job(plan.worker_slot, plan.worker_id,
+                                      assign, (size_t)an, plan.job_id,
+                                      bin, bin_len);
+            }
+            free(bin);
+
+            if (send_rc != 0) {
+                pthread_mutex_lock(&g_state_mutex);
+                sched_job_t *j2 = jq_find_locked(plan.job_id);
+                sched_worker_t *w2 = wt_get_slot_locked(plan.worker_slot);
+                if (w2 && w2->worker_id == plan.worker_id && w2->state != WORKER_DEAD) {
+                    w2->free_cores += plan.cores;
+                    w2->free_ram_mb += plan.ram_mb;
+                    w2->free_gpu += plan.gpu;
+                    if (w2->running_jobs > 0) w2->running_jobs--;
+                }
+                if (j2 && j2->state == JOB_RUNNING && j2->worker_id == plan.worker_id) {
+                    jq_requeue_locked(plan.job_id);
+                }
+                pthread_mutex_unlock(&g_state_mutex);
+
+                log_line("SCHEDULER", "Job %llu dispatch to Worker %d failed -> moved back to QUEUED",
+                         (unsigned long long)plan.job_id, plan.worker_id);
+                char ev[160];
+                snprintf(ev, sizeof ev,
+                         "[Event] Job %llu dispatch to Worker %d failed, moved back to QUEUED.\n",
+                         (unsigned long long)plan.job_id, plan.worker_id);
+                ct_send_event(plan.username, ev);
+            }
+
+            pthread_mutex_lock(&g_state_mutex);
+            idx = 0; /* Re-scan from top after unlocking. */
+        }
+
+        if (!g_running) break;
+
+        struct timespec wake;
+        clock_gettime(CLOCK_MONOTONIC, &wake);
+        wake.tv_sec += 1;
+        pthread_cond_timedwait(&g_sched_cond, &g_state_mutex, &wake);
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+    return NULL;
+}
+
+static int valid_username(const char *s) {
+    size_t n = strlen(s);
+    if (n < 1 || n > 31) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char ch = s[i];
+        if (!(isalnum((unsigned char)ch) || ch == '_' || ch == '-' || ch == '.')) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void *handle_connection(void *arg) {
+    pthread_detach(pthread_self());
+    int fd = *(int *)arg;
+    free(arg);
+
+    uint32_t type = 0, len = 0;
+    void *payload = NULL;
+    if (recv_msg(fd, &type, &payload, &len) != 0) {
+        free(payload);
+        close(fd);
+        return NULL;
+    }
+
+    if (type == MSG_CLIENT_LOGIN) {
+        char *ubuf = strndup(payload ? (const char *)payload : "", len);
+        free(payload);
+        if (!ubuf) { close(fd); return NULL; }
+        ubuf[strcspn(ubuf, "\r\n")] = '\0';
+        if (!valid_username(ubuf)) {
+            log_line("SCHEDULER", "Rejected client with invalid username.");
+            const char *err = "Invalid username.\n";
+            send_msg(fd, MSG_ERROR, err, (uint32_t)strlen(err));
+            free(ubuf);
+            close(fd);
+            return NULL;
+        }
+        char username[MAX_NAME];
+        snprintf(username, sizeof username, "%s", ubuf);
+        free(ubuf);
+        handle_client_session(fd, username);
+    } else if (type == MSG_WORKER_REGISTER) {
+        char *rbuf = strndup(payload ? (const char *)payload : "", len);
+        free(payload);
+        if (!rbuf) { close(fd); return NULL; }
+        int cores = -1, gpu = 0;
+        unsigned long long ram_mb = 0;
+        if (sscanf(rbuf, "%d %llu %d", &cores, &ram_mb, &gpu) < 2 ||
+            cores < 1 || ram_mb == 0 || gpu < 0) {
+            log_line("SCHEDULER", "Rejected worker with invalid registration '%s'.", rbuf);
+            free(rbuf);
+            close(fd);
+            return NULL;
+        }
+        free(rbuf);
+        handle_worker_session(fd, cores, (uint64_t)ram_mb, gpu);
+    } else {
+        log_line("SCHEDULER", "Unexpected initial message type %u on fd %d; closing.",
+                 (unsigned)type, fd);
+        free(payload);
+        close(fd);
+    }
+
+    return NULL;
+}
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    sched_cfg_t cfg;
+    if (parse_args(argc, argv, &cfg) != 0) {
+        usage(argv[0]);
+        return 2;
+    }
 
-    log_line("SCHEDULER", "build OK (queue cap %d, discovery UDP %d)" , QUEUE_CAPACITY, DEFAULT_DISCOVERY_PORT);
+    signal(SIGPIPE, SIG_IGN);
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        log_line("SCHEDULER", "socket() failed: %s", strerror(errno));
+    g_sched_algo = cfg.algo;
+
+    pthread_condattr_t cattr;
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_sched_cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+
+    jq_init();
+    wt_init();
+    ct_init();
+
+    log_line("SCHEDULER", "Started on port %u. Algorithm: %s",
+             (unsigned)cfg.sched_port,
+             cfg.algo == OSN_SCHED_FIFO ? "FIFO" : "PRIORITY");
+
+    int listen_fd = tcp_listen(cfg.sched_port, 64);
+    if (listen_fd < 0) {
+        log_line("SCHEDULER", "tcp_listen(%u) failed: %s",
+                 (unsigned)cfg.sched_port, strerror(errno));
         return 1;
     }
 
-
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(DEFAULT_DISCOVERY_PORT);
-
-
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        log_line("SCHEDULER", "bind() failed: %s", strerror(errno));
-        close(fd);
+    pthread_t disc_tid;
+    if (pthread_create(&disc_tid, NULL, discovery_thread, &cfg) != 0) {
+        log_line("SCHEDULER", "Failed to start discovery thread: %s", strerror(errno));
+        close(listen_fd);
         return 1;
     }
+    pthread_detach(disc_tid);
 
-    if (listen(fd, 5) < 0) {
-        log_line("SCHEDULER", "listen() failed: %s", strerror(errno));
-        close(fd);
+    pthread_t sched_tid;
+    if (pthread_create(&sched_tid, NULL, scheduler_loop_thread, NULL) != 0) {
+        log_line("SCHEDULER", "Failed to start scheduler loop thread: %s", strerror(errno));
+        close(listen_fd);
         return 1;
     }
-    pthread_t discovery_thread;
-    if (pthread_create(&discovery_thread,NULL, server_discovery, NULL) != 0) {
-        log_line("SCHEDULER", "pthread_create() failed: %s", strerror(errno));
-        close(fd);
-        return 1;
-    }
+    pthread_detach(sched_tid);
 
-    initQueue(&job_queue, QUEUE_CAPACITY);
+    log_line("SCHEDULER", "Listening for incoming connections...");
 
-    while (1) {
-        struct sockaddr_in client_addr;
-        socklen_t addr_len = sizeof(client_addr);
-        printf("Waiting for incoming connections...\n");
-        int new_fd = accept(fd, (struct sockaddr *)&client_addr, &addr_len);
+    for (;;) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof peer;
+        int new_fd = accept(listen_fd, (struct sockaddr *)&peer, &plen);
         if (new_fd < 0) {
-            perror("accept failed");
+            if (errno == EINTR) continue;
+            log_line("SCHEDULER", "accept() failed: %s", strerror(errno));
             continue;
         }
 
-        // Allocate heap memory for the descriptor so threads don't overwrite each other
-        int *client_fd_ptr = malloc(sizeof(int));
-        if (client_fd_ptr == NULL) {
-            perror("malloc failed");
+        int *fd_ptr = malloc(sizeof(int));
+        if (!fd_ptr) {
             close(new_fd);
             continue;
         }
-        *client_fd_ptr = new_fd;
+        *fd_ptr = new_fd;
 
-        // 3. Create the thread and run handle_client()
-        pthread_t thread_id;
-        if (pthread_create(&thread_id, NULL, handle_client, client_fd_ptr) != 0) {
-            perror("pthread_create failed");
-            free(client_fd_ptr);
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, handle_connection, fd_ptr) != 0) {
+            log_line("SCHEDULER", "pthread_create() failed: %s", strerror(errno));
+            free(fd_ptr);
             close(new_fd);
         }
     }
 
-
-
-
-
-    pthread_join(discovery_thread, NULL);
     return 0;
 }

@@ -28,11 +28,18 @@ BINS := $(BUILD)/scheduler $(BUILD)/worker $(BUILD)/client
 WORKER_SRC := src/worker/sysinfo.c src/worker/discovery.c src/worker/jobrun.c
 WORKER_OBJ := $(WORKER_SRC:src/worker/%.c=$(BUILD)/worker_obj/%.o)
 
-.PHONY: all clean tests dirs
+SCHED_SRC := src/scheduler/job_queue.c src/scheduler/worker.c src/scheduler/client_table.c
+SCHED_OBJ := $(SCHED_SRC:src/scheduler/%.c=$(BUILD)/scheduler_obj/%.o)
+
+.PHONY: all clean tests dirs scheduler worker client
 all: dirs $(BINS)
 
+scheduler: $(BUILD)/scheduler
+worker: $(BUILD)/worker
+client: $(BUILD)/client
+
 dirs:
-	@mkdir -p $(BUILD)/common $(BUILD)/worker_obj
+	@mkdir -p $(BUILD)/common $(BUILD)/worker_obj $(BUILD)/scheduler_obj
 
 # Shared objects
 $(BUILD)/common/%.o: src/common/%.c | dirs
@@ -42,9 +49,13 @@ $(BUILD)/common/%.o: src/common/%.c | dirs
 $(BUILD)/worker_obj/%.o: src/worker/%.c | dirs
 	$(CC) $(CFLAGS) -Isrc/worker -c $< -o $@
 
+# Scheduler helper objects
+$(BUILD)/scheduler_obj/%.o: src/scheduler/%.c | dirs
+	$(CC) $(CFLAGS) -Isrc/scheduler -c $< -o $@
+
 # Each program = its own .c + the shared objects
-$(BUILD)/scheduler: src/scheduler/scheduler.c $(COMMON_OBJ) | dirs
-	$(CC) $(CFLAGS) $< $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
+$(BUILD)/scheduler: src/scheduler/scheduler.c $(COMMON_OBJ) $(SCHED_OBJ) | dirs
+	$(CC) $(CFLAGS) -Isrc/scheduler $< $(COMMON_OBJ) $(SCHED_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
 $(BUILD)/worker: src/worker/worker.c $(COMMON_OBJ) $(WORKER_OBJ) | dirs
 	$(CC) $(CFLAGS) -Isrc/worker $< $(COMMON_OBJ) $(WORKER_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
