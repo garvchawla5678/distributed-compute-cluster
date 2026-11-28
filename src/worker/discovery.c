@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 int discover_scheduler(uint16_t discovery_port, char *out_ip, size_t out_ip_sz, uint16_t *out_port) {
-    int fd = udp_socket(0, 1);
+    int fd = udp_socket(0,1); // 0 = any port, 1 = broadcast
     if (fd < 0) {
         log_line("WORKER", "Discovery socket error: %s", strerror(errno));
         return -1;
@@ -41,20 +41,22 @@ int discover_scheduler(uint16_t discovery_port, char *out_ip, size_t out_ip_sz, 
         char buf[128];
         struct sockaddr_in from;
         socklen_t fromlen = sizeof from;
-        ssize_t n = recvfrom(fd, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &fromlen);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fromlen);
         if (n < 0) {
             log_line("WORKER", "Discovery attempt %d/%d: no reply within %ds.", attempt, DISCOVERY_RETRIES, DISCOVERY_TIMEOUT_SEC);
             continue;
         }
         buf[n] = '\0';
 
-        // Expect "OSN <ip> <port>" 
-        char ip[64];
+        char shed_ip[INET_ADDRSTRLEN];
+        inet_ntop(AF_INET, &from.sin_addr, shed_ip, sizeof(shed_ip));
+
+        // Expect "OSN <port>" 
         unsigned port = 0;
-        if (sscanf(buf, "OSN %63s %u", ip, &port) == 2 && port > 0 && port <= 65535) {
-            snprintf(out_ip, out_ip_sz, "%s", ip);
+        if (sscanf(buf, "OSN %u", &port) == 1 && port > 0 && port <= 65535) {
+            snprintf(out_ip, out_ip_sz, "%s", shed_ip);
             *out_port = (uint16_t)port;
-            log_line("WORKER", "Discovery found scheduler at %s:%u (attempt %d).", ip, port, attempt);
+            log_line("WORKER", "Discovery found scheduler at %s:%u (attempt %d).", shed_ip, port, attempt);
             close(fd);
             return 0;
         }
