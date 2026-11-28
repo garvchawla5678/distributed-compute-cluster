@@ -62,6 +62,9 @@ typedef enum {
     MSG_LOGS_END          = 28,  // scheduler -> client: footer/end of logs  
     MSG_CANCEL            = 29,  // client -> scheduler: job id     
 
+    // asynchronous push to the submitting client
+    MSG_EVENT             = 40,  // scheduler -> client: "[Event] ..." line 
+
     // scheduler <-> worker
     MSG_ASSIGN_JOB        = 50,  // scheduler -> worker: run this job        
     MSG_BINARY_CHUNK      = 51,  // scheduler -> worker: file bytes
