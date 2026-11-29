@@ -50,8 +50,7 @@ void ct_destroy(void) {
     pthread_mutex_unlock(&g_clients_mutex);
 }
 
-static int send_to_slot(int slot, int client_id, uint32_t type,
-                        const void *payload, uint32_t len) {
+static int send_to_slot(int slot, int client_id, uint32_t type, const void *payload, uint32_t len) {
     if (slot < 0 || slot >= MAX_CLIENTS) return -1;
     sched_client_t *c = &g_clients[slot];
     pthread_mutex_lock(&c->send_mutex);
@@ -127,8 +126,7 @@ void ct_finish_log_followers(uint64_t job_id) {
     }
 }
 
-static int parse_and_submit(const char *username, const char *payload, uint32_t len,
-                            uint64_t *out_job_id, submit_result_t *out_res) {
+static int parse_and_submit(const char *username, const char *payload, uint32_t len, uint64_t *out_job_id, submit_result_t *out_res) {
     *out_job_id = 0;
     *out_res = SUBMIT_BAD_REQUEST;
 

@@ -7,8 +7,7 @@
 #define DISCOVERY_TIMEOUT_SEC  2      // wait per discovery attempt      
 #define DISCOVERY_RETRIES      3      // discovery attempts before fallback
 #define OUTPUT_POLL_MS         500
-#define DEFAULT_SCHEDULER_CLIENT_PORT    8888   // TCP scheduler port default
-#define DEFAULT_SCHEDULER_WORKER_PORT    8889   // TCP scheduler port default
+
 #define QUEUE_CAPACITY         1024    /* bounded job queue capacity (4A) */
 
 #define MAX_NAME               64      // usernames, tags, etc.
@@ -26,21 +25,6 @@ typedef enum {
     JOB_LOST,             // was RUNNING on a now-DEAD worker 
     JOB_FAILED_PERMANENT  // exceeded retry limit                            
 } job_state_t;
-
-struct Job {
-    uint64_t job_id;          // unique job id (scheduler-assigned) 
-    int worker_id;           // assigned worker id (-1 if unassigned)
-    int cores;               // requested CPU cores
-    uint64_t ram_mb;         // requested RAM in MB
-    int time_sec;            // requested walltime in seconds
-    int prio;                // priority (higher = more important)
-    int gpu;                 // requested GPU count
-    int transfer;            // 1 = binary shipped; 0 = PATH command by name
-    char username[MAX_NAME]; // submitting user
-    char cmd[MAX_CMD];       // command line to execute
-    job_state_t state; 
-    char job_data[MAX_MSG];  // current job state
-};
 
 // worker states
 typedef enum {
