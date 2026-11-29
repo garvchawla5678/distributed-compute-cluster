@@ -4,7 +4,10 @@
 #include "discovery.h"
 #include "sysinfo.h"
 #include "jobrun.h"
+#include "wlink.h"
+#include "telemetry.h"
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -231,6 +234,27 @@ static void serve(int fd, int worker_id, int is_root) {
     }
 }
 
+static volatile sig_atomic_t g_hb_run = 0;
+
+static void *heartbeat_thread(void *arg) {
+    (void)arg;
+    while (g_hb_run) {
+        double load = telem_load_pct();
+        int64_t jid; pid_t pid; uint64_t rl, rss, peak; double cpu; unsigned long fl;
+        int active = wlink_job_snapshot(&jid, &pid, &rl, &rss, &peak, &cpu, &fl);
+
+        char buf[256];
+        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, active ? 1 : 0);
+        if (active && n > 0 && n < (int)sizeof buf) {
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)jid, (unsigned long long)rss, (unsigned long long)peak, (long)(cpu * 1000.0), fl);
+        }
+        if (n > 0) wlink_send(MSG_HEARTBEAT, buf, (uint32_t)n);
+
+        for (int i = 0; i < 10 && g_hb_run; i++) usleep(200 * 1000);
+    }
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     worker_cfg_t cfg;
     if (parse_args(argc, argv, &cfg) != 0) {
@@ -240,6 +264,7 @@ int main(int argc, char **argv) {
 
     // A broken scheduler socket must not kill the worker with SIGPIPE. 
     signal(SIGPIPE, SIG_IGN);
+    wlink_init();
 
     int is_root = (geteuid() == 0);
     if (!is_root) {
@@ -259,7 +284,16 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        wlink_set_fd(fd);
+        g_hb_run = 1;
+        pthread_t hb;
+        int hb_ok = (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0);
+
         serve(fd, worker_id, is_root);
+        
+        g_hb_run = 0;
+        if (hb_ok) pthread_join(hb, NULL);
+        wlink_set_fd(-1);
         close(fd);
 
         log_line("WORKER", "Disconnected. Killing running jobs and re-registering as a new worker...");
