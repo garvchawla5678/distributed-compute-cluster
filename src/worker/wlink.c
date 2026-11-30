@@ -2,13 +2,13 @@
 #include "../common/net.h"
 
 #include <pthread.h>
+#include <signal.h>
 #include <string.h>
 
 static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_fd = -1;
 
-static pthread_mutex_t g_job_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct {
+typedef struct {
     int active;
     int64_t job_id;
     pid_t pid;
@@ -17,12 +17,16 @@ static struct {
     uint64_t peak_kb;
     double cpu_sec;
     unsigned long faults;
-} g_job;
+    int cancel_requested;
+} wjob_t;
+
+static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static wjob_t g_jobs[MAX_WORKER_JOBS];
 
 void wlink_init(void) {
-    pthread_mutex_lock(&g_job_lock);
-    memset(&g_job, 0, sizeof g_job);
-    pthread_mutex_unlock(&g_job_lock);
+    pthread_mutex_lock(&g_jobs_lock);
+    memset(g_jobs, 0, sizeof g_jobs);
+    pthread_mutex_unlock(&g_jobs_lock);
     pthread_mutex_lock(&g_send_lock);
     g_fd = -1;
     pthread_mutex_unlock(&g_send_lock);
@@ -42,48 +46,113 @@ int wlink_send(uint32_t type, const void *payload, uint32_t len) {
     return rc;
 }
 
+// Find the slot holding job_id (caller holds g_jobs_lock). -1 if absent.
+static int find_slot_locked(int64_t job_id) {
+    for (int i = 0; i < MAX_WORKER_JOBS; i++)
+        if (g_jobs[i].active && g_jobs[i].job_id == job_id) return i;
+    return -1;
+}
+
 void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
-    pthread_mutex_lock(&g_job_lock);
-    g_job.active = 1;
-    g_job.job_id = job_id;
-    g_job.pid = pid;
-    g_job.ram_limit_mb = ram_limit_mb;
-    g_job.rss_kb = 0;
-    g_job.peak_kb = 0;
-    g_job.cpu_sec = 0.0;
-    g_job.faults = 0;
-    pthread_mutex_unlock(&g_job_lock);
-}
-
-void wlink_job_update(uint64_t rss_kb, double cpu_sec, unsigned long faults) {
-    pthread_mutex_lock(&g_job_lock);
-    if (g_job.active) {
-        g_job.rss_kb  = rss_kb;
-        if (rss_kb > g_job.peak_kb) g_job.peak_kb = rss_kb;
-        g_job.cpu_sec = cpu_sec;
-        g_job.faults  = faults;
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = -1;
+    for (int i = 0; i < MAX_WORKER_JOBS; i++) {
+        if (!g_jobs[i].active) { slot = i; break; }
     }
-    pthread_mutex_unlock(&g_job_lock);
-}
-
-void wlink_job_end(void) {
-    pthread_mutex_lock(&g_job_lock);
-    g_job.active = 0;
-    pthread_mutex_unlock(&g_job_lock);
-}
-
-int wlink_job_snapshot(int64_t *job_id, pid_t *pid, uint64_t *ram_limit_mb, uint64_t *rss_kb, uint64_t *peak_kb, double *cpu_sec, unsigned long *faults) {
-    pthread_mutex_lock(&g_job_lock);
-    int active = g_job.active;
-    if (active) {
-        if (job_id)*job_id = g_job.job_id;
-        if (pid)*pid = g_job.pid;
-        if (ram_limit_mb) *ram_limit_mb = g_job.ram_limit_mb;
-        if (rss_kb)*rss_kb = g_job.rss_kb;
-        if (peak_kb)*peak_kb = g_job.peak_kb;
-        if (cpu_sec)*cpu_sec = g_job.cpu_sec;
-        if (faults)*faults = g_job.faults;
+    if (slot >= 0) {
+        wjob_t *j = &g_jobs[slot];
+        memset(j, 0, sizeof *j);
+        j->active = 1;
+        j->job_id = job_id;
+        j->pid = pid;
+        j->ram_limit_mb = ram_limit_mb;
     }
-    pthread_mutex_unlock(&g_job_lock);
-    return active;
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+void wlink_job_update(int64_t job_id, uint64_t rss_kb, double cpu_sec, unsigned long faults) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    if (slot >= 0) {
+        wjob_t *j = &g_jobs[slot];
+        j->rss_kb = rss_kb;
+        if (rss_kb > j->peak_kb) j->peak_kb = rss_kb;
+        j->cpu_sec = cpu_sec;
+        j->faults = faults;
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+uint64_t wlink_job_peak(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    uint64_t peak = (slot >= 0) ? g_jobs[slot].peak_kb : 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return peak;
+}
+
+void wlink_job_end(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    if (slot >= 0) g_jobs[slot].active = 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+int wlink_job_request_kill(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    int killed = 0;
+    if (slot >= 0) {
+        g_jobs[slot].cancel_requested = 1;
+        if (g_jobs[slot].pid > 0) {
+            kill(g_jobs[slot].pid, SIGKILL);
+            killed = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+    return killed;
+}
+
+int wlink_job_cancel_requested(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    int req = (slot >= 0) ? g_jobs[slot].cancel_requested : 0;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return req;
+}
+
+int wlink_jobs_snapshot(wjob_snap_t out[], int max) {
+    int n = 0;
+    pthread_mutex_lock(&g_jobs_lock);
+    for (int i = 0; i < MAX_WORKER_JOBS && n < max; i++) {
+        if (!g_jobs[i].active) continue;
+        out[n].job_id  = g_jobs[i].job_id;
+        out[n].rss_kb  = g_jobs[i].rss_kb;
+        out[n].peak_kb = g_jobs[i].peak_kb;
+        out[n].cpu_sec = g_jobs[i].cpu_sec;
+        out[n].faults  = g_jobs[i].faults;
+        n++;
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+    return n;
+}
+
+int wlink_running_count(void) {
+    int n = 0;
+    pthread_mutex_lock(&g_jobs_lock);
+    for (int i = 0; i < MAX_WORKER_JOBS; i++)
+        if (g_jobs[i].active) n++;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return n;
+}
+
+void wlink_kill_all(void) {
+    pthread_mutex_lock(&g_jobs_lock);
+    for (int i = 0; i < MAX_WORKER_JOBS; i++) {
+        if (g_jobs[i].active && g_jobs[i].pid > 0) {
+            g_jobs[i].cancel_requested = 1;
+            kill(g_jobs[i].pid, SIGKILL);
+        }
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
 }

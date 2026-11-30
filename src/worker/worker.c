@@ -171,6 +171,24 @@ static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     return (js->argc > 0) ? 0 : -1;
 }
 
+// Context handed to a per-job thread.
+typedef struct {
+    job_spec_t js;
+    unsigned char *bin;
+    size_t binlen;
+    int is_root;
+    int worker_id;
+} job_ctx_t;
+
+static void *job_thread(void *arg) {
+    job_ctx_t *ctx = (job_ctx_t *)arg;
+    jobrun_execute(&ctx->js, ctx->bin, ctx->binlen, ctx->is_root, ctx->worker_id);
+    jobrun_free_argv(&ctx->js);
+    free(ctx->bin);
+    free(ctx);
+    return NULL;
+}
+
 static void serve(int fd, int worker_id, int is_root) {
     for (;;) {
         uint32_t type, len;
@@ -199,8 +217,7 @@ static void serve(int fd, int worker_id, int is_root) {
                 if (js.transfer) {
                     uint32_t t2, l2;
                     void *p2 = NULL;
-                    if (recv_msg(fd, &t2, &p2, &l2) != 0 ||
-                        t2 != MSG_BINARY_CHUNK) {
+                    if (recv_msg(fd, &t2, &p2, &l2) != 0 || t2 != MSG_BINARY_CHUNK) {
                         log_line("WORKER", "Worker %d: expected binary for job %lld, connection error.", worker_id, (long long)js.job_id);
                         free(p2);
                         jobrun_free_argv(&js);
@@ -218,15 +235,39 @@ static void serve(int fd, int worker_id, int is_root) {
                     free(p2);
                 }
 
-                jobrun_execute(&js, bin, binlen, is_root, worker_id);
-                free(bin);
-                jobrun_free_argv(&js);
+                job_ctx_t *ctx = malloc(sizeof *ctx);
+                if (!ctx) { free(bin); jobrun_free_argv(&js); break; }
+                ctx->js = js;        
+                ctx->bin = bin;     
+                ctx->binlen = binlen;
+                ctx->is_root = is_root;
+                ctx->worker_id = worker_id;
+                pthread_t jt;
+                if (pthread_create(&jt, NULL, job_thread, ctx) == 0) {
+                    pthread_detach(jt);
+                } else {
+                    log_line("WORKER", "Worker %d: could not start job thread.", worker_id);
+                    jobrun_free_argv(&js);
+                    free(bin);
+                    free(ctx);
+                }
                 break;
             }
-            case MSG_KILL_JOB:
-                log_line("WORKER", "Worker %d: received KILL_JOB (M2, ignored).", worker_id);
+            case MSG_KILL_JOB: {
+                int64_t kjid = 0;
+                if (payload && len > 0) {
+                    char tmp[32];
+                    size_t c = (len < sizeof tmp - 1) ? len : sizeof tmp - 1;
+                    memcpy(tmp, payload, c); tmp[c] = 0;
+                    kjid = strtoll(tmp, NULL, 10);
+                }
+                if (kjid > 0 && wlink_job_request_kill(kjid))
+                    log_line("WORKER", "Worker %d: KILL requested for job %lld.", worker_id, (long long)kjid);
+                else
+                    log_line("WORKER", "Worker %d: KILL for unknown/finished job %lld.", worker_id, (long long)kjid);
                 free(payload);
                 break;
+            }
             default:
                 free(payload);
                 break;
@@ -240,13 +281,13 @@ static void *heartbeat_thread(void *arg) {
     (void)arg;
     while (g_hb_run) {
         double load = telem_load_pct();
-        int64_t jid; pid_t pid; uint64_t rl, rss, peak; double cpu; unsigned long fl;
-        int active = wlink_job_snapshot(&jid, &pid, &rl, &rss, &peak, &cpu, &fl);
+        wjob_snap_t snaps[MAX_WORKER_JOBS];
+        int count = wlink_jobs_snapshot(snaps, MAX_WORKER_JOBS);
 
-        char buf[256];
-        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, active ? 1 : 0);
-        if (active && n > 0 && n < (int)sizeof buf) {
-            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)jid, (unsigned long long)rss, (unsigned long long)peak, (long)(cpu * 1000.0), fl);
+        char buf[4096];
+        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, count);
+        for (int i = 0; i < count && n > 0 && n < (int)sizeof buf; i++) {
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)snaps[i].job_id, (unsigned long long)snaps[i].rss_kb, (unsigned long long)snaps[i].peak_kb, (long)(snaps[i].cpu_sec * 1000.0), snaps[i].faults);
         }
         if (n > 0) wlink_send(MSG_HEARTBEAT, buf, (uint32_t)n);
 
@@ -293,6 +334,7 @@ int main(int argc, char **argv) {
         
         g_hb_run = 0;
         if (hb_ok) pthread_join(hb, NULL);
+        wlink_kill_all();
         wlink_set_fd(-1);
         close(fd);
 

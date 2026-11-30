@@ -86,7 +86,8 @@ typedef enum {
 
 typedef enum {
     RESULT_COMPLETED = 0,
-    RESULT_FAILED             
+    RESULT_FAILED,      
+    RESULT_CANCELLED       
 } job_result_t;
 
 static inline const char *osn_job_state_name(job_state_t s) {

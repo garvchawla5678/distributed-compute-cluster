@@ -199,6 +199,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
     time_t start = time(NULL);
     int killed_by_us = 0;
+    int cancelled = 0;
     const char *kill_reason = NULL;
 
     for (;;) {
@@ -211,6 +212,13 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             job_result_t outcome = RESULT_FAILED;
             int code = 1;
             char diag[256];
+
+            if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+                killed_by_us = 1;
+                cancelled = 1;
+                kill_reason = "Cancelled by user";
+                log_line(tag, "Cancelled by user");
+            }
 
             if (killed_by_us) {
                 snprintf(diag, sizeof diag, "%s", kill_reason);
@@ -244,11 +252,10 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
             send_result(js->job_id, outcome, code, diag);
             {
-                uint64_t peak_kb = 0;
-                if (wlink_job_snapshot(NULL, NULL, NULL, NULL, &peak_kb, NULL, NULL))
-                    log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
+                uint64_t peak_kb = wlink_job_peak(js->job_id);
+                log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
             }
-            wlink_job_end();
+            wlink_job_end(js->job_id);
             break;
         }
 
@@ -256,7 +263,16 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         uint64_t rss_kb = 0; double cpu_sec = 0.0; unsigned long faults = 0;
         if (telem_sample(pid, &rss_kb, &cpu_sec, &faults) == 0)
-            wlink_job_update(rss_kb, cpu_sec, faults);
+            wlink_job_update(js->job_id, rss_kb, cpu_sec, faults);
+
+        // Cancellation (Section 5C): the scheduler asked us to kill this job. 
+        if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+            kill(pid, SIGKILL);
+            killed_by_us = 1;
+            cancelled = 1;
+            kill_reason = "Cancelled by user";
+            log_line(tag, "Cancelled by user");
+        }
 
         /* Wall-clock deadline (RLIMIT_CPU won't catch a sleeping job). */
         if (!killed_by_us && (time(NULL) - start) >= js->time_sec) {
@@ -266,6 +282,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             static char tr[64];
             snprintf(tr, sizeof tr, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
             kill_reason = tr;
+            log_line(tag, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
         }
 
 #if defined(__APPLE__)
@@ -276,6 +293,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 kill_reason = "Memory limit exceeded";
+                log_line(tag, kill_reason);
             }
         }
 #endif
