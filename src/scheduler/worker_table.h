@@ -8,6 +8,9 @@
 #include "../common/protocol.h"
 
 #define MAX_WORKERS 256
+#define HB_INTERVAL_SEC    2.0
+#define HB_FIRST_MISS_SEC  2.5
+#define HB_DEAD_MISSES     3
 
 typedef struct {
     int in_use;
@@ -44,10 +47,15 @@ sched_worker_t *wt_get_slot_locked(int slot_idx);
 int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
                 size_t assign_len, uint64_t job_id,
                 const unsigned char *bin, size_t bin_len);
+int wt_kill_job(int worker_id, uint64_t job_id);
 
 /* Format MSG_NODES_RESP payload. Caller must NOT hold g_state_mutex.
  * Caller must free(*out_buf). */
 int wt_format_nodes(char **out_buf, uint32_t *out_len);
+
+/* Check all workers for missed heartbeats, transition ALIVE -> SUSPECTED -> DEAD,
+ * rescue jobs from DEAD workers, and notify owners. Caller must NOT hold g_state_mutex. */
+void wt_check_heartbeats(void);
 
 /* Run the worker message loop after receiving MSG_WORKER_REGISTER.
  * Closes fd before returning. */

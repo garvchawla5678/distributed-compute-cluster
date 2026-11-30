@@ -285,6 +285,12 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             log_line(tag, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
         }
 
+        if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+            kill(pid, SIGKILL);
+            killed_by_us = 1;
+            kill_reason = "Cancelled by scheduler";
+        }
+
 #if defined(__APPLE__)
         // macOS memory enforcement via RSS polling.
         if (!killed_by_us && js->ram_mb > 0) {

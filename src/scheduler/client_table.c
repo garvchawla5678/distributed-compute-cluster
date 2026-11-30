@@ -388,8 +388,51 @@ void handle_client_session(int fd, const char *username) {
                 handle_logs_request(slot, client_id, username, (const char *)payload, len);
                 break;
             case MSG_CANCEL: {
-                const char *err = "cancel is not implemented in Milestone 1.\n";
-                send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
+                char *req = strndup(payload ? (const char *)payload : "", len);
+                char *end = NULL;
+                unsigned long long jid = req ? strtoull(req, &end, 10) : 0;
+                while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+                if (!req || jid == 0 || !end || *end != '\0') {
+                    const char *err = "Invalid cancel request.\n";
+                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
+                    free(req);
+                    break;
+                }
+                free(req);
+                job_state_t previous = JOB_QUEUED;
+                int worker_id = -1, cancelled = 0, forbidden = 0;
+                char owner[MAX_NAME] = "";
+                pthread_mutex_lock(&g_state_mutex);
+                sched_job_t *job = jq_find_locked((uint64_t)jid);
+                if (job && strcmp(job->username, username) != 0) forbidden = 1;
+                else if (job && (worker_id = job->worker_id, jq_cancel_locked((uint64_t)jid, &previous) == 0)) {
+                    snprintf(owner, sizeof owner, "%s", job->username);
+                    cancelled = 1;
+                    pthread_cond_signal(&g_sched_cond);
+                }
+                pthread_mutex_unlock(&g_state_mutex);
+                if (!cancelled) {
+                    char err[128];
+                    int en = snprintf(err, sizeof err, forbidden ? "You may only cancel your own jobs.\n" : "Job %llu cannot be cancelled.\n", jid);
+                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)en);
+                    break;
+                }
+                if (previous == JOB_RUNNING && wt_kill_job(worker_id, (uint64_t)jid) != 0) {
+                    pthread_mutex_lock(&g_state_mutex);
+                    sched_job_t *job = jq_find_locked((uint64_t)jid);
+                    if (job && job->state == JOB_CANCELLED) job->state = JOB_RUNNING;
+                    pthread_mutex_unlock(&g_state_mutex);
+                    const char *err = "Could not send cancellation to the worker.\n";
+                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
+                    log_line("SCHEDULER", "Failed to send cancellation for job %llu to worker %d", jid, worker_id);
+                    break;
+                }
+                char ev[192];
+                snprintf(ev, sizeof ev, "[Event] Job %llu %s -> CANCELLED (requested by %s).\n",
+                         jid, osn_job_state_name(previous), username);
+                ct_send_event(owner, ev);
+                ct_finish_log_followers((uint64_t)jid);
+                sched_wakeup();
                 break;
             }
             default:

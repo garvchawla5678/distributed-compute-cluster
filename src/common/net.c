@@ -101,7 +101,8 @@ ssize_t read_n(int fd, void *buf, size_t n) {
     return (ssize_t)got;
 }
 
-ssize_t write_n(int fd, const void *buf, size_t n) {
+ssize_t write_n(int fd, const void *buf, size_t n) 
+{
     size_t sent = 0;
     const char *p = buf;
     while (sent < n) {
