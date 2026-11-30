@@ -20,6 +20,6 @@ void jobrun_free_argv(job_spec_t *js);
 
 /* Returns 0 on a clean run (regardless of the job's own success/failure),
  -1 only on a worker-side error that prevented running the job. */
-int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, int is_root, int worker_id);
+int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, int is_root, int worker_id);
 
 #endif

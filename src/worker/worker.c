@@ -218,7 +218,7 @@ static void serve(int fd, int worker_id, int is_root) {
                     free(p2);
                 }
 
-                jobrun_execute(fd, &js, bin, binlen, is_root, worker_id);
+                jobrun_execute(&js, bin, binlen, is_root, worker_id);
                 free(bin);
                 jobrun_free_argv(&js);
                 break;
