@@ -213,70 +213,61 @@ void jq_remove_queued_at_locked(size_t idx) {
     g_jq.queued_count--;
 }
 
+void jq_remove_queued_id_locked(uint64_t job_id) {
+    for (size_t i = 0; i < g_jq.queued_count; i++) {
+        if (g_jq.queued_ids[i] == job_id) {
+            jq_remove_queued_at_locked(i);
+            return;
+        }
+    }
+}
+
+int jq_state_is_terminal(job_state_t s) {
+    return s == JOB_COMPLETED || s == JOB_FAILED ||
+           s == JOB_CANCELLED || s == JOB_FAILED_PERMANENT;
+}
+
 void jq_append_log(uint64_t job_id, const char *data, size_t len) {
+    pthread_mutex_lock(&g_state_mutex);
+    jq_append_log_locked(job_id, data, len);
+    pthread_mutex_unlock(&g_state_mutex);
+}
+
+/* Keeps the LAST JOB_LOG_BUF_CAP (64 KiB) bytes of each job's output (Section 6). */
+void jq_append_log_locked(uint64_t job_id, const char *data, size_t len) {
     if (!data || len == 0) return;
 
-    pthread_mutex_lock(&g_state_mutex);
     sched_job_t *job = jq_find_locked(job_id);
-    if (!job) {
-        pthread_mutex_unlock(&g_state_mutex);
-        return;
-    }
+    if (!job) return;
 
-    if (len >= JOB_LOG_BUF_CAP) {
-        /* Keep only the last JOB_LOG_BUF_CAP bytes. */
-        if (!job->log_buf) {
-            job->log_buf = malloc(JOB_LOG_BUF_CAP);
-            job->log_cap = job->log_buf ? JOB_LOG_BUF_CAP : 0;
-        }
-        if (job->log_buf) {
-            memcpy(job->log_buf, data + (len - JOB_LOG_BUF_CAP), JOB_LOG_BUF_CAP);
-            job->log_len = JOB_LOG_BUF_CAP;
-        }
-        pthread_mutex_unlock(&g_state_mutex);
-        return;
+    /* Only the tail matters if a single chunk is bigger than the whole buffer. */
+    if (len > JOB_LOG_BUF_CAP) {
+        data += len - JOB_LOG_BUF_CAP;
+        len = JOB_LOG_BUF_CAP;
     }
 
     size_t needed = job->log_len + len;
-    if (needed > JOB_LOG_BUF_CAP) {
-        if (!job->log_buf) {
-            job->log_buf = malloc(JOB_LOG_BUF_CAP);
-            job->log_cap = job->log_buf ? JOB_LOG_BUF_CAP : 0;
-        }
-        if (job->log_buf) {
-            if (job->log_cap < JOB_LOG_BUF_CAP) {
-                char *nb = realloc(job->log_buf, JOB_LOG_BUF_CAP);
-                if (nb) {
-                    job->log_buf = nb;
-                    job->log_cap = JOB_LOG_BUF_CAP;
-                }
-            }
-            size_t keep = JOB_LOG_BUF_CAP - len;
-            if (keep > 0 && job->log_len > keep) {
-                memmove(job->log_buf, job->log_buf + (job->log_len - keep), keep);
-                job->log_len = keep;
-            }
-            memcpy(job->log_buf + job->log_len, data, len);
-            job->log_len += len;
-        }
-    } else {
-        if (needed > job->log_cap) {
-            size_t new_cap = job->log_cap ? job->log_cap * 2 : 4096;
-            while (new_cap < needed) new_cap *= 2;
-            if (new_cap > JOB_LOG_BUF_CAP) new_cap = JOB_LOG_BUF_CAP;
-            char *nb = realloc(job->log_buf, new_cap);
-            if (nb) {
-                job->log_buf = nb;
-                job->log_cap = new_cap;
-            }
-        }
-        if (job->log_buf && job->log_len + len <= job->log_cap) {
-            memcpy(job->log_buf + job->log_len, data, len);
-            job->log_len += len;
-        }
+
+    /* Grow (doubling, capped at 64 KiB) until it fits or we hit the cap. */
+    if (needed > job->log_cap && job->log_cap < JOB_LOG_BUF_CAP) {
+        size_t new_cap = job->log_cap ? job->log_cap : 4096;
+        while (new_cap < needed && new_cap < JOB_LOG_BUF_CAP) new_cap *= 2;
+        if (new_cap > JOB_LOG_BUF_CAP) new_cap = JOB_LOG_BUF_CAP;
+        char *nb = realloc(job->log_buf, new_cap);
+        if (!nb) return;                     /* out of memory: drop this chunk */
+        job->log_buf = nb;
+        job->log_cap = new_cap;
     }
 
-    pthread_mutex_unlock(&g_state_mutex);
+    /* Still too big -> buffer is at the 64 KiB cap: drop the oldest bytes. */
+    if (needed > job->log_cap) {
+        size_t drop = needed - job->log_cap;       /* drop <= log_len here */
+        memmove(job->log_buf, job->log_buf + drop, job->log_len - drop);
+        job->log_len -= drop;
+    }
+
+    memcpy(job->log_buf + job->log_len, data, len);
+    job->log_len += len;
 }
 
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,

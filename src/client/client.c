@@ -22,6 +22,9 @@
 // Global state
 static volatile sig_atomic_t g_sigint = 0;  
 static int  g_following_job = -1;  // job id being followed (-f)   
+static int  g_logs_job = -1;       // job id of a pending plain `logs` (no -f)
+static size_t g_logs_bytes = 0;    // bytes printed for the current logs request
+static int  g_logs_last_nl = 1;    // did the last printed log byte end a line?
 static char g_user[MAX_NAME];
 
 static void on_sigint(int signo) { 
@@ -140,9 +143,25 @@ static int connect_and_login(const client_cfg_t *c) {
     return fd;
 }
 
-static void prompt(void) { fputs("client> ", stdout); fflush(stdout); }
+static int g_at_prompt = 0;   // last thing printed was "client> "
+// While following logs (-f) the screen belongs to the log stream: no prompt.
+static void prompt(void) {
+    if (g_following_job >= 0) return;
+    fputs("client> ", stdout);
+    fflush(stdout);
+    g_at_prompt = 1;
+}
+
+// Strict positive job id: "12" ok, "12x" / "-3" / "" rejected.
+static int parse_job_id(const char *s) {
+    if (!s || !*s) return -1;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (*end != '\0' || v < 1 || v > 2147483647L) return -1;
+    return (int)v;
+}
 // Move off the current prompt line before printing async output.
-static void async_nl(void) { fputc('\n', stdout); }
+static void async_nl(void) { fputc('\n', stdout); g_at_prompt = 0; }
 
 // Rendering scheduler responses
 static void render_nodes(const char *p, uint32_t len) {
@@ -175,14 +194,24 @@ static void render_nodes(const char *p, uint32_t len) {
 static void render_status(const char *p, uint32_t len) {
     char *buf = strndup(p, len);
     if (!buf) return;
-    buf[strcspn(buf, "\r\n")] = '\0';
+    char *rest = strchr(buf, '\n');          // line 1 = "<id> <STATE> <worker|None> <user>"
+    if (rest) *rest++ = '\0';
     int id = 0;
     char state[32] = "?", worker[32] = "-", user[MAX_NAME] = "-";
     if (sscanf(buf, "%d %31s %31s %63s", &id, state, worker, user) >= 2) {
-        printf("Job %d: %s   Worker: %s   User: %s\n", id, state, worker, user);
+        printf("Job %d [%s]   User: %s\n", id, state, user);
     } else {
         printf("%s\n", buf);
     }
+    // Any further lines (e.g. telemetry "Current RAM: ..." from 5D) are shown as-is.
+    if (rest) {
+        char *save = NULL;
+        for (char *ln = strtok_r(rest, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+            if (*ln) printf("  - %s\n", ln);
+        }
+    }
+    if (id > 0) printf("[Job %d] Assigned to: %s%s\n", id,
+                       strcmp(worker, "None") ? "Worker " : "", worker);
     free(buf);
 }
 
@@ -211,11 +240,45 @@ static void render_submit_ack(const char *p, uint32_t len) {
 
 static void render_log_chunk(const char *p, uint32_t len) {
     const char *nl = memchr(p, '\n', len);
-    size_t off = nl ? (size_t)(nl - p) + 1 : 0;
+    if (!nl) return;
+    int jid = atoi(p);
+    // Drop chunks for a job we're no longer showing (e.g. arrived just after Ctrl+C).
+    if (jid != g_following_job && jid != g_logs_job) return;
+    size_t off = (size_t)(nl - p) + 1;
     if (len > off) {
+        if (g_at_prompt) { fputc('\n', stdout); g_at_prompt = 0; }
         fwrite(p + off, 1, len - off, stdout);
         fflush(stdout);
+        g_logs_bytes += len - off;
+        g_logs_last_nl = (p[len - 1] == '\n');
     }
+}
+
+// MSG_LOGS_END payload: "<job_id> <STATE>\n"  (Section 6)
+static void render_logs_end(const char *p, uint32_t len) {
+    char buf[64];
+    size_t n = len < sizeof buf - 1 ? len : sizeof buf - 1;
+    memcpy(buf, p ? p : "", n);
+    buf[n] = '\0';
+    int jid = -1;
+    char state[32] = "";
+    sscanf(buf, "%d %31s", &jid, state);
+    if (jid < 0 && len == 0) jid = (g_following_job >= 0) ? g_following_job : g_logs_job;  // old scheduler
+
+    if (!g_logs_last_nl || g_at_prompt) fputc('\n', stdout);
+    g_at_prompt = 0;
+    if (jid >= 0 && jid == g_following_job) {
+        printf("-- Job %d finished --\n", jid);
+        g_following_job = -1;
+    } else if (jid >= 0 && jid == g_logs_job) {
+        if (g_logs_bytes == 0) printf("(Job %d has no output yet)\n", jid);
+        g_logs_job = -1;
+    } else {
+        return;   // stale END for something we stopped watching; keep quiet
+    }
+    g_logs_bytes = 0;
+    g_logs_last_nl = 1;
+    prompt();
 }
 
 static void handle_message(uint32_t type, const char *p, uint32_t len) {
@@ -245,15 +308,12 @@ static void handle_message(uint32_t type, const char *p, uint32_t len) {
             render_log_chunk(p, len);
             break;
         case MSG_LOGS_END:
-            if (g_following_job >= 0) g_following_job = -1;
-            async_nl();
-            printf("--- end of logs ---\n");
-            prompt();
+            render_logs_end(p, len);
             break;
         case MSG_OK:
             if (len > 0) {
                 async_nl();
-                printf("[server] %.*s", (int)len, p);
+                printf("%.*s", (int)len, p);
                 if (p[len - 1] != '\n') fputc('\n', stdout);
                 prompt();
             }
@@ -372,10 +432,23 @@ static int handle_command(int fd, char *line) {
             send_msg(fd, MSG_STATUS_REQ, req, (uint32_t)n);
         }
     } else if (!strcmp(tok[0], "logs")) {
-        if (ntok < 2) { printf("usage: logs <job_id> [-f]\n"); prompt(); }
-        else {
-            int job = atoi(tok[1]);
-            int follow = (ntok >= 3 && !strcmp(tok[2], "-f")) ? 1 : 0;
+        int job = (ntok >= 2) ? parse_job_id(tok[1]) : -1;
+        int follow = (ntok >= 3 && !strcmp(tok[2], "-f")) ? 1 : 0;
+        if (job < 0 || (ntok >= 3 && !follow) || ntok > 3) {
+            printf("usage: logs <job_id> [-f]\n");
+            prompt();
+        } else {
+            // Starting a new view replaces any current one.
+            if (g_following_job >= 0) {
+                char stop[48];
+                int sn = snprintf(stop, sizeof stop, "%d 2\n", g_following_job);
+                send_msg(fd, MSG_LOGS_REQ, stop, (uint32_t)sn);
+            }
+            g_following_job = -1;
+            g_logs_job = -1;
+            g_logs_bytes = 0;
+            g_logs_last_nl = 1;
+
             char req[48];
             int n = snprintf(req, sizeof req, "%d %d\n", job, follow);
             if (send_msg(fd, MSG_LOGS_REQ, req, (uint32_t)n) == 0) {
@@ -383,6 +456,8 @@ static int handle_command(int fd, char *line) {
                     g_following_job = job;
                     printf("Following logs for job %d (Ctrl+C to stop)...\n", job);
                     fflush(stdout);
+                } else {
+                    g_logs_job = job;
                 }
             } else {
                 printf("logs: failed to send request.\n");
@@ -392,12 +467,26 @@ static int handle_command(int fd, char *line) {
     } else if (!strcmp(tok[0], "submit")) {
         do_submit(fd, tok, ntok);
     } else if (!strcmp(tok[0], "cancel")) {
-        if (ntok < 2) { printf("usage: cancel <job_id>\n"); prompt(); }
+        int job = (ntok == 2) ? parse_job_id(tok[1]) : -1;
+        if (job < 0) { printf("usage: cancel <job_id>\n"); prompt(); }
         else {
             char req[32];
-            int n = snprintf(req, sizeof req, "%d\n", atoi(tok[1]));
-            send_msg(fd, MSG_CANCEL, req, (uint32_t)n);
+            int n = snprintf(req, sizeof req, "%d\n", job);
+            if (send_msg(fd, MSG_CANCEL, req, (uint32_t)n) != 0) {
+                printf("cancel: failed to send request.\n");
+                prompt();
+            }
+            // Reply (MSG_OK / MSG_ERROR) and the [Event] arrive asynchronously.
         }
+    } else if (!strcmp(tok[0], "help")) {
+        printf("Commands:\n"
+               "  nodes                          list workers\n"
+               "  submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>] [args...]\n"
+               "  status <job_id>                job state, worker, live usage\n"
+               "  logs <job_id> [-f]             print output (-f: follow live, Ctrl+C to stop)\n"
+               "  cancel <job_id>                cancel a queued or running job\n"
+               "  quit                           exit\n");
+        prompt();
     } else {
         printf("Unknown command '%s'. Type 'help'.\n", tok[0]);
         prompt();
@@ -423,8 +512,10 @@ static int session(int fd) {
                 int n = snprintf(req, sizeof req, "%d 2\n", g_following_job);
                 send_msg(fd, MSG_LOGS_REQ, req, (uint32_t)n);
                 g_following_job = -1;
-                async_nl();
-                printf("(stopped following logs)\n");
+                g_logs_bytes = 0;
+                if (!g_logs_last_nl) fputc('\n', stdout);
+                g_logs_last_nl = 1;
+                printf("\n(stopped following logs)\n");
                 prompt();
             } else {
                 async_nl();
@@ -488,6 +579,7 @@ static int session(int fd) {
                     inbuf[i] = '\0';
                     char *line = inbuf + start;
                     line[strcspn(line, "\r")] = '\0';
+                    g_at_prompt = 0;   // user pressed Enter: cursor is on a fresh line
                     if (handle_command(fd, line)) return 0;  
                     start = i + 1;
                 }
@@ -547,6 +639,7 @@ int main(int argc, char **argv) {
         int rc = session(fd);
         close(fd);
         g_following_job = -1;
+        g_logs_job = -1;
 
         if (rc == 0) {
             log_line("CLIENT", "Bye.");

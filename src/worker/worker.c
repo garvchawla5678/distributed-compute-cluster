@@ -6,6 +6,7 @@
 #include "jobrun.h"
 #include "wlink.h"
 #include "telemetry.h"
+#include "control.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -171,24 +172,45 @@ static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     return (js->argc > 0) ? 0 : -1;
 }
 
-static void serve(int fd, int worker_id, int is_root) {
+enum { SERVE_LOST = 0, SERVE_DRAINED = 1 };
+
+/* Main receive loop. Never blocks for more than ~500 ms without checking
+ * stdin / Ctrl+C (drain, Section 9). While a job runs, jobrun_execute() keeps
+ * reading the socket via ctl_wait(), so MSG_KILL_JOB is handled immediately
+ * (5C) and anything else is queued and handled here afterwards, in order. */
+static int serve(int fd, int worker_id, int is_root) {
+    char tag[32];
+    snprintf(tag, sizeof tag, "WORKER %d", worker_id);
+    ctl_set_connection(fd, worker_id);
+
     for (;;) {
+        ctl_service();
+        if (ctl_conn_lost()) {
+            log_line(tag, "Lost connection to scheduler.");
+            return SERVE_LOST;
+        }
+        if (!ctl_has_pending()) {
+            if (ctl_draining()) {
+                /* Nothing running, nothing queued locally: we're done. */
+                log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
+                return SERVE_DRAINED;
+            }
+            ctl_wait(-1, OUTPUT_POLL_MS);
+            continue;
+        }
+
         uint32_t type, len;
         void *payload = NULL;
-        int r = recv_msg(fd, &type, &payload, &len);
-        if (r != 0) {
-            char tag[32];
-            snprintf(tag, sizeof tag, "WORKER %d", worker_id);
-            log_line(tag, "Lost connection to scheduler.");
+        if (ctl_next_msg(&type, &payload, &len) != 0) {
             free(payload);
-            return;
+            continue;                       /* conn_lost is now set */
         }
 
         switch (type) {
             case MSG_ASSIGN_JOB: {
                 job_spec_t js;
                 if (parse_assign((char *)payload, len, &js) != 0) {
-                    log_line("WORKER", "Worker %d: malformed job assignment.", worker_id);
+                    log_line(tag, "Malformed job assignment.");
                     free(payload);
                     break;
                 }
@@ -199,13 +221,12 @@ static void serve(int fd, int worker_id, int is_root) {
                 if (js.transfer) {
                     uint32_t t2, l2;
                     void *p2 = NULL;
-                    if (recv_msg(fd, &t2, &p2, &l2) != 0 ||
-                        t2 != MSG_BINARY_CHUNK) {
-                        log_line("WORKER", "Worker %d: expected binary for job %lld, connection error.", worker_id, (long long)js.job_id);
+                    if (ctl_next_msg(&t2, &p2, &l2) != 0 || t2 != MSG_BINARY_CHUNK) {
+                        log_line(tag, "Expected binary for job %lld, connection error.", (long long)js.job_id);
                         free(p2);
                         jobrun_free_argv(&js);
-                        free(bin);
-                        return;
+                        if (ctl_conn_lost()) return SERVE_LOST;
+                        break;
                     }
 
                     char *hdr_end = memchr(p2, '\n', l2);
@@ -213,7 +234,7 @@ static void serve(int fd, int worker_id, int is_root) {
                         size_t off = (size_t)(hdr_end - (char *)p2) + 1;
                         binlen = l2 - off;
                         bin = malloc(binlen ? binlen : 1);
-                        memcpy(bin, (char *)p2 + off, binlen);
+                        if (bin) memcpy(bin, (char *)p2 + off, binlen);
                     }
                     free(p2);
                 }
@@ -223,10 +244,6 @@ static void serve(int fd, int worker_id, int is_root) {
                 jobrun_free_argv(&js);
                 break;
             }
-            case MSG_KILL_JOB:
-                log_line("WORKER", "Worker %d: received KILL_JOB (M2, ignored).", worker_id);
-                free(payload);
-                break;
             default:
                 free(payload);
                 break;
@@ -234,7 +251,7 @@ static void serve(int fd, int worker_id, int is_root) {
     }
 }
 
-static volatile sig_atomic_t g_hb_run = 0;
+static _Atomic int g_hb_run = 0;   /* atomic: read by the heartbeat thread, written by main */
 
 static void *heartbeat_thread(void *arg) {
     (void)arg;
@@ -274,7 +291,15 @@ int main(int argc, char **argv) {
     clamp_resources(&cfg);
     log_line("WORKER", "Starting. cores:%d ram:%lluMB gpu:%d discovery UDP:%u", cfg.cores, (unsigned long long)cfg.ram_mb, cfg.gpu, (unsigned)cfg.discovery_port);
 
+    ctl_init();   /* Ctrl+C == drain (Section 9) */
+
     for (;;) {
+        ctl_service();
+        if (ctl_draining()) {
+            log_line("WORKER", "Drain requested while not connected; nothing to finish. Exiting.");
+            return 0;
+        }
+
         int worker_id = 0;
         int fd = connect_and_register(&cfg, &worker_id);
         if (fd < 0) {
@@ -289,12 +314,19 @@ int main(int argc, char **argv) {
         pthread_t hb;
         int hb_ok = (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0);
 
-        serve(fd, worker_id, is_root);
-        
-        g_hb_run = 0;
+        int rc = serve(fd, worker_id, is_root);
+
+        g_hb_run = 0;                 /* heartbeats kept going during the drain */
         if (hb_ok) pthread_join(hb, NULL);
         wlink_set_fd(-1);
+        ctl_set_connection(-1, worker_id);
         close(fd);
+
+        if (rc == SERVE_DRAINED) return 0;
+        if (ctl_draining()) {
+            log_line("WORKER", "Connection lost while draining. Exiting.");
+            return 0;
+        }
 
         log_line("WORKER", "Disconnected. Killing running jobs and re-registering as a new worker...");
         sleep(1);  
