@@ -85,22 +85,22 @@ static int parse_args(int argc, char **argv, sched_cfg_t *cfg) {
     return 0;
 }
 
-static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
-    snprintf(out_ip, sz, "127.0.0.1");
-    int tmp = socket(AF_INET, SOCK_DGRAM, 0);
-    if (tmp < 0) return;
+// static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
+//     snprintf(out_ip, sz, "127.0.0.1");
+//     int tmp = socket(AF_INET, SOCK_DGRAM, 0);
+//     if (tmp < 0) return;
 
-    struct sockaddr_in dst = *peer;
-    if (dst.sin_port == 0) dst.sin_port = htons(9);
-    if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
-        struct sockaddr_in local;
-        socklen_t llen = sizeof local;
-        if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
-            inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
-        }
-    }
-    close(tmp);
-}
+//     struct sockaddr_in dst = *peer;
+//     if (dst.sin_port == 0) dst.sin_port = htons(9);
+//     if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
+//         struct sockaddr_in local;
+//         socklen_t llen = sizeof local;
+//         if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
+//             inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
+//         }
+//     }
+//     close(tmp);
+// }
 
 static void *discovery_thread(void *arg) {
     const sched_cfg_t *cfg = (const sched_cfg_t *)arg;
@@ -133,16 +133,8 @@ static void *discovery_thread(void *arg) {
             inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof peer_ip);
 
             char reply[128];
-            int rlen;
-            if (strncmp(buf, "DISCOVER 1", 10) == 0) {
-                char local_ip[INET_ADDRSTRLEN];
-                determine_local_ip_for(&peer, local_ip, sizeof local_ip);
-                rlen = snprintf(reply, sizeof reply, "OSN %s %u\n",
-                                local_ip, (unsigned)cfg->sched_port);
-            } else {
-                rlen = snprintf(reply, sizeof reply, "OSN %u\n",
+            int rlen = snprintf(reply, sizeof reply, "OSN %u\n",
                                 (unsigned)cfg->sched_port);
-            }
 
             if (sendto(udp_fd, reply, (size_t)rlen, 0,
                        (struct sockaddr *)&peer, peer_len) < 0) {
@@ -213,6 +205,7 @@ typedef struct {
     int eff_prio;
     int gpu;
     int transfer;
+    int attempt;
     char username[MAX_NAME];
     char src_path[PATH_MAX];
     char cmd[MAX_CMD];
@@ -280,6 +273,7 @@ static void *scheduler_loop_thread(void *arg) {
             plan.eff_prio = jq_effective_prio(job, now);
             plan.gpu = job->gpu;
             plan.transfer = job->transfer;
+            plan.attempt = job->attempt;
             snprintf(plan.username, sizeof plan.username, "%s", job->username);
             snprintf(plan.src_path, sizeof plan.src_path, "%s", job->src_path);
             snprintf(plan.cmd, sizeof plan.cmd, "%s", job->cmd);
@@ -326,21 +320,27 @@ static void *scheduler_loop_thread(void *arg) {
             }
 
             if (g_sched_algo == OSN_SCHED_PRIORITY) {
-                log_line("SCHEDULER", "Job %llu (prio %d, eff %d) -> Worker %d (chosen: %s)",
+                log_line("SCHEDULER", "Job %llu (prio %d, eff %d) -> Worker %d (%s)",
                          (unsigned long long)plan.job_id, plan.prio, plan.eff_prio,
                          plan.worker_id, plan.reason);
             } else {
-                log_line("SCHEDULER", "Job %llu -> Worker %d (chosen: %s)",
+                log_line("SCHEDULER", "Job %llu -> Worker %d (%s)",
                          (unsigned long long)plan.job_id, plan.worker_id, plan.reason);
             }
             log_line("SCHEDULER", "Job %llu QUEUED -> RUNNING on Worker %d",
                      (unsigned long long)plan.job_id, plan.worker_id);
 
             /* Push RUNNING event before sending MSG_ASSIGN_JOB so it never arrives after COMPLETED. */
-            char run_ev[128];
-            snprintf(run_ev, sizeof run_ev,
-                     "[Event] Job %llu RUNNING on Worker %d.\n",
-                     (unsigned long long)plan.job_id, plan.worker_id);
+            char run_ev[160];
+            if (plan.attempt > 1) {
+                snprintf(run_ev, sizeof run_ev,
+                         "[Event] Job %llu (attempt %d) RUNNING on Worker %d.\n",
+                         (unsigned long long)plan.job_id, plan.attempt, plan.worker_id);
+            } else {
+                snprintf(run_ev, sizeof run_ev,
+                         "[Event] Job %llu RUNNING on Worker %d.\n",
+                         (unsigned long long)plan.job_id, plan.worker_id);
+            }
             ct_send_event(plan.username, run_ev);
 
             char assign[MAX_CMD + 128];
@@ -399,6 +399,17 @@ static void *scheduler_loop_thread(void *arg) {
         pthread_cond_timedwait(&g_sched_cond, &g_state_mutex, &wake);
     }
     pthread_mutex_unlock(&g_state_mutex);
+    return NULL;
+}
+
+static void *heartbeat_checker_thread(void *arg) {
+    (void)arg;
+    while (g_running) {
+        struct timespec ts = { 0, 500 * 1000 * 1000L };
+        nanosleep(&ts, NULL);
+        if (!g_running) break;
+        wt_check_heartbeats();
+    }
     return NULL;
 }
 
@@ -516,6 +527,14 @@ int main(int argc, char **argv) {
         return 1;
     }
     pthread_detach(sched_tid);
+
+    pthread_t hb_tid;
+    if (pthread_create(&hb_tid, NULL, heartbeat_checker_thread, NULL) != 0) {
+        log_line("SCHEDULER", "Failed to start heartbeat checker thread: %s", strerror(errno));
+        close(listen_fd);
+        return 1;
+    }
+    pthread_detach(hb_tid);
 
     log_line("SCHEDULER", "Listening for incoming connections...");
 
