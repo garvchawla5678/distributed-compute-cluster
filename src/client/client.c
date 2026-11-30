@@ -104,51 +104,7 @@ static int prompt_username(char *out, size_t outsz) {
 
 // UDP Discovery
 static int client_discover(uint16_t discovery_port, char *out_ip, size_t out_ip_sz, uint16_t *out_port) {
-    int fd = udp_socket(0, 1);
-    if (fd < 0) {
-        log_line("CLIENT", "Discovery socket error: %s", strerror(errno));
-        return -1;
-    }
-
-    struct timeval tv = { .tv_sec = DISCOVERY_TIMEOUT_SEC, .tv_usec = 0 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-
-    struct sockaddr_in bcast;
-    memset(&bcast, 0, sizeof bcast);
-    bcast.sin_family = AF_INET;
-    bcast.sin_port = htons(discovery_port);
-    bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-
-    char req[64];
-    int reqlen = snprintf(req, sizeof req, "DISCOVER %d\n", 1);
-
-    for (int attempt = 1; attempt <= DISCOVERY_RETRIES; attempt++) {
-        if (sendto(fd, req, (size_t)reqlen, 0, (struct sockaddr *)&bcast, sizeof bcast) < 0) {
-            log_line("CLIENT", "Discovery attempt %d: broadcast failed: %s", attempt, strerror(errno));
-            continue;
-        }
-        char buf[128];
-        struct sockaddr_in from;
-        socklen_t fromlen = sizeof from;
-        ssize_t n = recvfrom(fd, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &fromlen);
-        if (n < 0) {
-            log_line("CLIENT", "Discovery attempt %d/%d: no reply within %ds.", attempt, DISCOVERY_RETRIES, DISCOVERY_TIMEOUT_SEC);
-            continue;
-        }
-        buf[n] = '\0';
-        char ip[64];
-        unsigned port = 0;
-        if (sscanf(buf, "OSN %63s %u", ip, &port) == 2 && port > 0 && port <= 65535) {
-            snprintf(out_ip, out_ip_sz, "%s", ip);
-            *out_port = (uint16_t)port;
-            log_line("CLIENT", "Discovery found scheduler at %s:%u (attempt %d).", ip, port, attempt);
-            close(fd);
-            return 0;
-        }
-        log_line("CLIENT", "Discovery attempt %d: malformed reply '%s'.", attempt, buf);
-    }
-    close(fd);
-    return -1;
+    return net_discover(discovery_port, "CLIENT", out_ip, out_ip_sz, out_port);
 }
 
 static int connect_and_login(const client_cfg_t *c) {
@@ -324,7 +280,7 @@ static void do_submit(int fd, char **tok, int ntok) {
     int cores = -1, tsec = -1, prio = -1, gpu = 0;
     long ram = -1;
 
-    // argv for the program: token 0 is the binary; non-flag tokens are args. 
+    // argv for the program: token 0 is the binary; non-flag tokens are args.
     char argbuf[MAX_CMD];
     size_t argoff = 0;
     argbuf[0] = '\0';
@@ -341,7 +297,7 @@ static void do_submit(int fd, char **tok, int ntok) {
         } else if (!strcmp(tok[i], "-gpu") && i + 1 < ntok) {
             gpu = atoi(tok[++i]);
         } else {
-            // Treating as an argument to the submitted program. 
+            // Treating as an argument to the submitted program.
             int w = snprintf(argbuf + argoff, sizeof argbuf - argoff, "%s%s", argoff ? " " : "", tok[i]);
             if (w > 0 && (size_t)w < sizeof argbuf - argoff) argoff += (size_t)w;
         }
@@ -357,10 +313,22 @@ static void do_submit(int fd, char **tok, int ntok) {
     char token0[PATH_MAX];
     snprintf(token0, sizeof token0, "%s", binary);
 
+    int looks_like_path = (strchr(binary, '/') != NULL || strchr(binary, '\\') != NULL);
     struct stat st;
     char resolved[PATH_MAX];
-    if (stat(binary, &st) == 0 && S_ISREG(st.st_mode) &&
-        access(binary, R_OK) == 0 && realpath(binary, resolved)) {
+
+    if (looks_like_path) {
+        if (strchr(binary, '\\') != NULL) {
+            printf("submit error: '%s' looks like a Windows path; inside WSL/Linux use '/mnt/c/...' or './...'.\n", binary);
+            prompt();
+            return;
+        }
+        if (stat(binary, &st) != 0 || !S_ISREG(st.st_mode) ||
+            access(binary, R_OK) != 0 || !realpath(binary, resolved)) {
+            printf("submit error: binary file '%s' is not readable or does not exist: %s\n", binary, strerror(errno));
+            prompt();
+            return;
+        }
         transfer = 1;
         snprintf(token0, sizeof token0, "%s", resolved);
     }

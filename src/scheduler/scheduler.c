@@ -85,22 +85,22 @@ static int parse_args(int argc, char **argv, sched_cfg_t *cfg) {
     return 0;
 }
 
-static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
-    snprintf(out_ip, sz, "127.0.0.1");
-    int tmp = socket(AF_INET, SOCK_DGRAM, 0);
-    if (tmp < 0) return;
+// static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
+//     snprintf(out_ip, sz, "127.0.0.1");
+//     int tmp = socket(AF_INET, SOCK_DGRAM, 0);
+//     if (tmp < 0) return;
 
-    struct sockaddr_in dst = *peer;
-    if (dst.sin_port == 0) dst.sin_port = htons(9);
-    if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
-        struct sockaddr_in local;
-        socklen_t llen = sizeof local;
-        if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
-            inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
-        }
-    }
-    close(tmp);
-}
+//     struct sockaddr_in dst = *peer;
+//     if (dst.sin_port == 0) dst.sin_port = htons(9);
+//     if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
+//         struct sockaddr_in local;
+//         socklen_t llen = sizeof local;
+//         if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
+//             inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
+//         }
+//     }
+//     close(tmp);
+// }
 
 static void *discovery_thread(void *arg) {
     const sched_cfg_t *cfg = (const sched_cfg_t *)arg;
@@ -133,16 +133,8 @@ static void *discovery_thread(void *arg) {
             inet_ntop(AF_INET, &peer.sin_addr, peer_ip, sizeof peer_ip);
 
             char reply[128];
-            int rlen;
-            if (strncmp(buf, "DISCOVER 1", 10) == 0) {
-                char local_ip[INET_ADDRSTRLEN];
-                determine_local_ip_for(&peer, local_ip, sizeof local_ip);
-                rlen = snprintf(reply, sizeof reply, "OSN %s %u\n",
-                                local_ip, (unsigned)cfg->sched_port);
-            } else {
-                rlen = snprintf(reply, sizeof reply, "OSN %u\n",
+            int rlen = snprintf(reply, sizeof reply, "OSN %u\n",
                                 (unsigned)cfg->sched_port);
-            }
 
             if (sendto(udp_fd, reply, (size_t)rlen, 0,
                        (struct sockaddr *)&peer, peer_len) < 0) {

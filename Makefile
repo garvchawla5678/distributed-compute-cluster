@@ -23,47 +23,36 @@ BUILD   := build
 COMMON_SRC := $(wildcard src/common/*.c)
 COMMON_OBJ := $(COMMON_SRC:src/common/%.c=$(BUILD)/common/%.o)
 
+# Per-program sources (each program = all its .c files + the shared objects).
+SCHED_SRC  := $(wildcard src/scheduler/*.c)
+WORKER_SRC := $(wildcard src/worker/*.c)
+CLIENT_SRC := $(wildcard src/client/*.c)
+
 BINS := $(BUILD)/scheduler $(BUILD)/worker $(BUILD)/client
 
-WORKER_SRC := src/worker/sysinfo.c src/worker/discovery.c src/worker/jobrun.c
-WORKER_OBJ := $(WORKER_SRC:src/worker/%.c=$(BUILD)/worker_obj/%.o)
-
-SCHED_SRC := src/scheduler/job_queue.c src/scheduler/worker.c src/scheduler/client_table.c
-SCHED_OBJ := $(SCHED_SRC:src/scheduler/%.c=$(BUILD)/scheduler_obj/%.o)
-
-.PHONY: all clean tests dirs scheduler worker client
+.PHONY: all clean tests mock mock-client dirs
 all: dirs $(BINS)
 
-scheduler: $(BUILD)/scheduler
-worker: $(BUILD)/worker
-client: $(BUILD)/client
-
 dirs:
-	@mkdir -p $(BUILD)/common $(BUILD)/worker_obj $(BUILD)/scheduler_obj
+	@mkdir -p $(BUILD)/common
 
 # Shared objects
 $(BUILD)/common/%.o: src/common/%.c | dirs
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# Worker helper objects
-$(BUILD)/worker_obj/%.o: src/worker/%.c | dirs
-	$(CC) $(CFLAGS) -Isrc/worker -c $< -o $@
+# Each program = all its own .c files + the shared objects
+$(BUILD)/scheduler: $(SCHED_SRC) $(COMMON_OBJ) | dirs
+	$(CC) $(CFLAGS) $(SCHED_SRC) $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
-# Scheduler helper objects
-$(BUILD)/scheduler_obj/%.o: src/scheduler/%.c | dirs
-	$(CC) $(CFLAGS) -Isrc/scheduler -c $< -o $@
+$(BUILD)/worker: $(WORKER_SRC) $(COMMON_OBJ) | dirs
+	$(CC) $(CFLAGS) $(WORKER_SRC) $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
-# Each program = its own .c + the shared objects
-$(BUILD)/scheduler: src/scheduler/scheduler.c $(COMMON_OBJ) $(SCHED_OBJ) | dirs
-	$(CC) $(CFLAGS) -Isrc/scheduler $< $(COMMON_OBJ) $(SCHED_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
+$(BUILD)/client: $(CLIENT_SRC) $(COMMON_OBJ) | dirs
+	$(CC) $(CFLAGS) $(CLIENT_SRC) $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
 
-$(BUILD)/worker: src/worker/worker.c $(COMMON_OBJ) $(WORKER_OBJ) | dirs
-	$(CC) $(CFLAGS) -Isrc/worker $< $(COMMON_OBJ) $(WORKER_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
-
-$(BUILD)/client: src/client/client.c $(COMMON_OBJ) | dirs
-	$(CC) $(CFLAGS) $< $(COMMON_OBJ) -o $@ $(LDFLAGS) $(LDLIBS)
-
-# Sample test jobs 
+# Sample test jobs: every tests/*.c is a standalone single-file program (no
+# common objects). Multi-file test tools live in tests/tools/ and are built by
+# their own targets (e.g. `mock`), so they are NOT matched by this glob.
 tests:
 	@mkdir -p tests/bin
 	@for f in tests/*.c; do \
@@ -72,10 +61,18 @@ tests:
 		$(CC) $(CSTD) $(WARN) -O2 "$$f" -o tests/bin/$$(basename $$f .c); \
 	done
 
+# Test-only mock scheduler used to exercise the worker in isolation. It needs
+# the common objects + proto header, so it is built here rather than by `tests`.
 mock: dirs $(COMMON_OBJ)
 	@mkdir -p tests/bin
 	$(CC) $(CFLAGS) tests/tools/mock_scheduler.c $(COMMON_OBJ) \
 		-o tests/bin/mock_scheduler $(LDFLAGS) $(LDLIBS)
+
+# Test-only mock scheduler that exercises the CLIENT (Part C) in isolation.
+mock-client: dirs $(COMMON_OBJ)
+	@mkdir -p tests/bin
+	$(CC) $(CFLAGS) tests/tools/mock_sched_client.c $(COMMON_OBJ) \
+		-o tests/bin/mock_sched_client $(LDFLAGS) $(LDLIBS)
 
 clean:
 	rm -rf $(BUILD) tests/bin
