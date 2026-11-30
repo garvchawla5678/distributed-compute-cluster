@@ -11,6 +11,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/time.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include "log.h"
 
 int tcp_listen(uint16_t port, int backlog) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -97,7 +101,8 @@ ssize_t read_n(int fd, void *buf, size_t n) {
     return (ssize_t)got;
 }
 
-ssize_t write_n(int fd, const void *buf, size_t n) {
+ssize_t write_n(int fd, const void *buf, size_t n) 
+{
     size_t sent = 0;
     const char *p = buf;
     while (sent < n) {
@@ -151,4 +156,80 @@ int set_nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int net_broadcast_discover(int fd, uint16_t port, const void *req, size_t reqlen) {
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof dst);
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(port);
+
+    int sent = 0;
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    if (sendto(fd, req, reqlen, 0, (struct sockaddr *)&dst, sizeof dst) >= 0) sent++;
+
+    struct ifaddrs *ifaces = NULL;
+    if (getifaddrs(&ifaces) == 0) {
+        for (struct ifaddrs *ifa = ifaces; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if (!(ifa->ifa_flags & IFF_UP)) continue;
+            if (!(ifa->ifa_flags & IFF_BROADCAST)) continue;
+            if (ifa->ifa_flags & IFF_LOOPBACK) continue;
+            struct sockaddr_in *b = (struct sockaddr_in *)ifa->ifa_broadaddr;
+            if (!b || b->sin_addr.s_addr == 0) continue;
+            dst.sin_addr = b->sin_addr;
+            if (sendto(fd, req, reqlen, 0, (struct sockaddr *)&dst, sizeof dst) >= 0) sent++;
+        }
+        freeifaddrs(ifaces);
+    }
+    return sent;
+}
+
+int net_discover(uint16_t discovery_port, const char *log_tag, char *out_ip, size_t out_ip_sz, uint16_t *out_port) {
+    const char *tag = log_tag ? log_tag : "DISCOVERY";
+    int fd = udp_socket(0, 1); 
+    if (fd < 0) {
+        log_line(tag, "Discovery socket error: %s", strerror(errno));
+        return -1;
+    }
+
+    struct timeval tv;
+    tv.tv_sec = DISCOVERY_TIMEOUT_SEC;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+
+    char req[64];
+    int reqlen = snprintf(req, sizeof req, "DISCOVER\n");
+
+    for (int attempt = 1; attempt <= DISCOVERY_RETRIES; attempt++) {
+        if (net_broadcast_discover(fd, discovery_port, req, (size_t)reqlen) == 0) {
+            log_line(tag, "Discovery attempt %d: broadcast failed: %s", attempt, strerror(errno));
+            continue;
+        }
+        for (;;) {
+            char buf[128];
+            struct sockaddr_in from;
+            socklen_t fromlen = sizeof from;
+            ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &fromlen);
+            if (n < 0) {
+                log_line(tag, "Discovery attempt %d/%d: no reply within %ds.", attempt, DISCOVERY_RETRIES, DISCOVERY_TIMEOUT_SEC);
+                break;
+            }
+            buf[n] = 0;
+
+            unsigned port = 0;
+            if (sscanf(buf, "OSN %u", &port) == 1 && port > 0 && port <= 65535) {
+                char sip[INET_ADDRSTRLEN];
+                inet_ntop(AF_INET, &from.sin_addr, sip, sizeof sip);
+                snprintf(out_ip, out_ip_sz, "%s", sip);
+                *out_port = (uint16_t)port;
+                log_line(tag, "Discovery found scheduler at %s:%u (attempt %d).", sip, port, attempt);
+                close(fd);
+                return 0;
+            }
+            log_line(tag, "Discovery attempt %d: ignoring malformed reply: %s", attempt, buf);
+        }
+    }
+    close(fd);
+    return -1;
 }

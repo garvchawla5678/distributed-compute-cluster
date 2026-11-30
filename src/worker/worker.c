@@ -4,7 +4,10 @@
 #include "discovery.h"
 #include "sysinfo.h"
 #include "jobrun.h"
+#include "wlink.h"
+#include "telemetry.h"
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -168,6 +171,20 @@ static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     return (js->argc > 0) ? 0 : -1;
 }
 
+typedef struct { job_spec_t js; unsigned char *bin; size_t binlen; int is_root, worker_id; } run_args_t;
+static pthread_mutex_t g_job_run_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void *run_job(void *arg) {
+    run_args_t *a = arg;
+    pthread_mutex_lock(&g_job_run_mutex);
+    jobrun_execute(&a->js, a->bin, a->binlen, a->is_root, a->worker_id);
+    pthread_mutex_unlock(&g_job_run_mutex);
+    free(a->bin);
+    jobrun_free_argv(&a->js);
+    free(a);
+    return NULL;
+}
+
 static void serve(int fd, int worker_id, int is_root) {
     for (;;) {
         uint32_t type, len;
@@ -215,20 +232,61 @@ static void serve(int fd, int worker_id, int is_root) {
                     free(p2);
                 }
 
-                jobrun_execute(fd, &js, bin, binlen, is_root, worker_id);
-                free(bin);
-                jobrun_free_argv(&js);
+                /* Keep receiving scheduler messages while this job runs. */
+                run_args_t *args = calloc(1, sizeof *args);
+                if (!args) {
+                    free(bin);
+                    jobrun_free_argv(&js);
+                    break;
+                }
+                args->js = js;
+                args->bin = bin;
+                args->binlen = binlen;
+                args->is_root = is_root;
+                args->worker_id = worker_id;
+                pthread_t job_thread;
+                if (pthread_create(&job_thread, NULL, run_job, args) == 0)
+                    pthread_detach(job_thread);
+                else {
+                    free(args->bin);
+                    jobrun_free_argv(&args->js);
+                    free(args);
+                }
                 break;
             }
-            case MSG_KILL_JOB:
-                log_line("WORKER", "Worker %d: received KILL_JOB (M2, ignored).", worker_id);
+            case MSG_KILL_JOB: {
+                int64_t jid = payload ? strtoll((char *)payload, NULL, 10) : 0;
+                wlink_job_request_cancel(jid);
+                log_line("WORKER", "Worker %d: requested cancellation of job %lld.", worker_id, (long long)jid);
                 free(payload);
                 break;
+            }
             default:
                 free(payload);
                 break;
         }
     }
+}
+
+static volatile sig_atomic_t g_hb_run = 0;
+
+static void *heartbeat_thread(void *arg) {
+    (void)arg;
+    while (g_hb_run) {
+        double load = telem_load_pct();
+        int64_t jid; pid_t pid; uint64_t rl, rss, peak; double cpu; unsigned long fl;
+        int active = wlink_job_snapshot(&jid, &pid, &rl, &rss, &peak, &cpu, &fl);
+
+        char buf[256];
+        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, active ? 1 : 0);
+        if (active && n > 0 && n < (int)sizeof buf) {
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)jid, (unsigned long long)rss, (unsigned long long)peak, (long)(cpu * 1000.0), fl);
+        }
+        if (n > 0) wlink_send(MSG_HEARTBEAT, buf, (uint32_t)n);
+
+        for (int i = 0; i < 10 && g_hb_run; i++) usleep(200 * 1000);
+    }
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -240,6 +298,7 @@ int main(int argc, char **argv) {
 
     // A broken scheduler socket must not kill the worker with SIGPIPE. 
     signal(SIGPIPE, SIG_IGN);
+    wlink_init();
 
     int is_root = (geteuid() == 0);
     if (!is_root) {
@@ -259,7 +318,16 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        wlink_set_fd(fd);
+        g_hb_run = 1;
+        pthread_t hb;
+        int hb_ok = (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0);
+
         serve(fd, worker_id, is_root);
+        
+        g_hb_run = 0;
+        if (hb_ok) pthread_join(hb, NULL);
+        wlink_set_fd(-1);
         close(fd);
 
         log_line("WORKER", "Disconnected. Killing running jobs and re-registering as a new worker...");

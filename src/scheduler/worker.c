@@ -166,6 +166,23 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
     return rc;
 }
 
+int wt_kill_job(int worker_id, uint64_t job_id) {
+    int slot = -1;
+    pthread_mutex_lock(&g_state_mutex);
+    for (int i = 0; i < MAX_WORKERS; i++)
+        if (g_workers[i].in_use && g_workers[i].worker_id == worker_id) { slot = i; break; }
+    pthread_mutex_unlock(&g_state_mutex);
+    if (slot < 0) return -1;
+    char payload[32];
+    int n = snprintf(payload, sizeof payload, "%llu\n", (unsigned long long)job_id);
+    sched_worker_t *w = &g_workers[slot];
+    pthread_mutex_lock(&w->send_mutex);
+    int rc = (w->in_use && w->worker_id == worker_id && w->fd >= 0)
+           ? send_msg(w->fd, MSG_KILL_JOB, payload, (uint32_t)n) : -1;
+    pthread_mutex_unlock(&w->send_mutex);
+    return rc;
+}
+
 int wt_format_nodes(char **out_buf, uint32_t *out_len) {
     typedef struct {
         int worker_id;
@@ -264,6 +281,7 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
 
     char owner[MAX_NAME] = "";
     int valid_transition = 0;
+    int was_cancelled = 0;
 
     pthread_mutex_lock(&g_state_mutex);
     sched_job_t *job = jq_find_locked((uint64_t)jid);
@@ -271,7 +289,8 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
 
     if (job) {
         snprintf(owner, sizeof owner, "%s", job->username);
-        if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
+        if ((job->state == JOB_RUNNING || job->state == JOB_CANCELLED) && job->worker_id == worker_id) {
+            was_cancelled = (job->state == JOB_CANCELLED);
             if (w && w->worker_id == worker_id) {
                 w->free_cores += job->cores;
                 if (w->free_cores > w->total_cores) w->free_cores = w->total_cores;
@@ -281,8 +300,10 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
                 if (w->free_gpu > w->total_gpu) w->free_gpu = w->total_gpu;
                 if (w->running_jobs > 0) w->running_jobs--;
             }
-            job->state = new_state;
-            snprintf(job->diagnosis, sizeof job->diagnosis, "%s", diag);
+            if (job->state != JOB_CANCELLED) {
+                job->state = new_state;
+                snprintf(job->diagnosis, sizeof job->diagnosis, "%s", diag);
+            }
             valid_transition = 1;
         }
     }
@@ -290,7 +311,9 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
     pthread_mutex_unlock(&g_state_mutex);
 
     if (valid_transition) {
-        if (completed) {
+        if (was_cancelled) {
+            log_line("SCHEDULER", "Job %llu cancellation reaped on Worker %d", jid, worker_id);
+        } else if (completed) {
             log_line("SCHEDULER", "Job %llu RUNNING -> COMPLETED on Worker %d (%s)",
                      jid, worker_id, *diag ? diag : "exit 0");
             char ev[256];

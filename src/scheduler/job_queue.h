@@ -77,4 +77,7 @@ int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
 int jq_get_logs_snapshot(uint64_t job_id, char **out_buf, size_t *out_len,
                          job_state_t *out_state);
 
+/* Cancel a job and remove it from the queue when applicable. Caller holds g_state_mutex. */
+int jq_cancel_locked(uint64_t job_id, job_state_t *old_state);
+
 #endif

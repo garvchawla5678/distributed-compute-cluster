@@ -213,6 +213,25 @@ void jq_remove_queued_at_locked(size_t idx) {
     g_jq.queued_count--;
 }
 
+int jq_cancel_locked(uint64_t job_id, job_state_t *old_state) {
+    sched_job_t *job = jq_find_locked(job_id);
+    if (!job || (job->state != JOB_QUEUED && job->state != JOB_RUNNING &&
+                 job->state != JOB_WAITING)) return -1;
+    if (old_state) *old_state = job->state;
+    if (job->state == JOB_QUEUED) {
+        for (size_t i = 0; i < g_jq.queued_count; i++) {
+            if (g_jq.queued_ids[i] == job_id) {
+                jq_remove_queued_at_locked(i);
+                break;
+            }
+        }
+    }
+    job->state = JOB_CANCELLED;
+    if (!old_state || *old_state != JOB_RUNNING) job->worker_id = -1;
+    snprintf(job->diagnosis, sizeof job->diagnosis, "Cancelled by user");
+    return 0;
+}
+
 void jq_append_log(uint64_t job_id, const char *data, size_t len) {
     if (!data || len == 0) return;
 

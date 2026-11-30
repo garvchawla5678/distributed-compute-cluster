@@ -2,6 +2,8 @@
 #include "../common/net.h"
 #include "../common/log.h"
 #include "../common/protocol.h"
+#include "wlink.h"
+#include "telemetry.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -15,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <limits.h>
 
 #if defined(__APPLE__)
 #  include <libproc.h>
@@ -29,7 +32,7 @@ void jobrun_free_argv(job_spec_t *js) {
 }
 
 // Sends the MSG_JOB_OUTPUT frame: "<job_id>\n" header + raw bytes.
-static void send_output(int sched_fd, int64_t job_id, const char *data, size_t len) {
+static void send_output(int64_t job_id, const char *data, size_t len) {
     if (len == 0) return;
     char hdr[32];
     int hlen = snprintf(hdr, sizeof hdr, "%lld\n", (long long)job_id);
@@ -38,24 +41,24 @@ static void send_output(int sched_fd, int64_t job_id, const char *data, size_t l
     if (!buf) return;
     memcpy(buf, hdr, (size_t)hlen);
     memcpy(buf + hlen, data, len);
-    send_msg(sched_fd, MSG_JOB_OUTPUT, buf, (uint32_t)total);
+    wlink_send(MSG_JOB_OUTPUT, buf, (uint32_t)total);
     free(buf);
 }
 
 // Sends the final MSG_JOB_RESULT line. 
-static void send_result(int sched_fd, int64_t job_id, job_result_t outcome, int code_or_sig, const char *diagnosis) {
+static void send_result(int64_t job_id, job_result_t outcome, int code_or_sig, const char *diagnosis) {
     char buf[512];
     int n = snprintf(buf, sizeof buf, "%lld %s %d %s\n", (long long)job_id, outcome == RESULT_COMPLETED ? "COMPLETED" : "FAILED", code_or_sig, diagnosis ? diagnosis : "");
-    if (n > 0) send_msg(sched_fd, MSG_JOB_RESULT, buf, (uint32_t)n);
+    if (n > 0) wlink_send(MSG_JOB_RESULT, buf, (uint32_t)n);
 }
 
 // Read any new bytes from fd at offset *pos and stream them. Updates *pos. 
-static void drain_output(int sched_fd, int64_t job_id, int logfd, off_t *pos) {
+static void drain_output(int64_t job_id, int logfd, off_t *pos) {
     char chunk[4096];
     for (;;) {
         ssize_t r = pread(logfd, chunk, sizeof chunk, *pos);
         if (r <= 0) break;
-        send_output(sched_fd, job_id, chunk, (size_t)r);
+        send_output(job_id, chunk, (size_t)r);
         *pos += r;
     }
 }
@@ -85,7 +88,7 @@ static const char *signal_phrase(int sig) {
     }
 }
 
-int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, int is_root, int worker_id) {
+int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, int is_root, int worker_id) {
     char tag[32];
     snprintf(tag, sizeof tag, "WORKER %d", worker_id);
 
@@ -96,13 +99,21 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
     char logpath[128];
     snprintf(logpath, sizeof logpath, "%s/output.log", jobdir);
 
-    char binpath[160];
+    char binpath[PATH_MAX];
     if (js->transfer) {
-        snprintf(binpath, sizeof binpath, "%s/%s", jobdir, js->argv[0]);
+        if (!js->argv || js->argc < 1 || !js->argv[0] || js->argv[0][0] == '\0') {
+            send_result(js->job_id, RESULT_FAILED, 127, "Worker received empty binary name");
+            return -1;
+        }
+        int bp = snprintf(binpath, sizeof binpath, "%s/%s", jobdir, js->argv[0]);
+        if (bp <= 0 || (size_t)bp >= sizeof binpath) {
+            send_result(js->job_id, RESULT_FAILED, 127, "Staged binary path too long");
+            return -1;
+        }
         int bfd = open(binpath, O_WRONLY | O_CREAT | O_TRUNC, 0755);
         if (bfd < 0 || write_n(bfd, binary_bytes, binary_len) != (ssize_t)binary_len) {
             if (bfd >= 0) close(bfd);
-            send_result(sched_fd, js->job_id, RESULT_FAILED, 127, "Worker could not stage the executable");
+            send_result(js->job_id, RESULT_FAILED, 127, "Worker could not stage the executable");
             return -1;
         }
         close(bfd);
@@ -119,7 +130,7 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
                 log_line(tag, "Job %lld: chown(binary) failed: %s", (long long)js->job_id, strerror(errno));
         } else {
             log_line(tag, "Job %lld: user 'nobody' not found; cannot drop privileges, NOT running job.", (long long)js->job_id);
-            send_result(sched_fd, js->job_id, RESULT_FAILED, 1, "Privilege drop failed (no 'nobody' user)");
+            send_result(js->job_id, RESULT_FAILED, 1, "Privilege drop failed (no 'nobody' user)");
             return -1;
         }
     } else {
@@ -130,7 +141,7 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
 
     pid_t pid = fork();
     if (pid < 0) {
-        send_result(sched_fd, js->job_id, RESULT_FAILED, 1, "Worker fork() failed");
+        send_result(js->job_id, RESULT_FAILED, 1, "Worker fork() failed");
         return -1;
     }
 
@@ -176,9 +187,13 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
             argv[0] = selfpath;
         }
         execvp(js->transfer ? argv[0] : saved0, argv);
+        fprintf(stderr, "execvp(%s) failed: %s\n", argv[0], strerror(errno));
+        fflush(stderr);
         _exit(127);
     }
 
+    wlink_job_start(js->job_id, pid, js->ram_mb);
+    
     int logfd = open(logpath, O_RDONLY | O_CREAT, 0644);
     off_t pos = 0;
 
@@ -191,7 +206,7 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
             // Final flush of output. 
-            if (logfd >= 0) drain_output(sched_fd, js->job_id, logfd, &pos);
+            if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
 
             job_result_t outcome = RESULT_FAILED;
             int code = 1;
@@ -227,11 +242,21 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
             else
                 log_line(tag, "Job %lld FAILED. Diagnosis: %s", (long long)js->job_id, diag);
 
-            send_result(sched_fd, js->job_id, outcome, code, diag);
+            send_result(js->job_id, outcome, code, diag);
+            {
+                uint64_t peak_kb = 0;
+                if (wlink_job_snapshot(NULL, NULL, NULL, NULL, &peak_kb, NULL, NULL))
+                    log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
+            }
+            wlink_job_end();
             break;
         }
 
-        if (logfd >= 0) drain_output(sched_fd, js->job_id, logfd, &pos);
+        if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
+
+        uint64_t rss_kb = 0; double cpu_sec = 0.0; unsigned long faults = 0;
+        if (telem_sample(pid, &rss_kb, &cpu_sec, &faults) == 0)
+            wlink_job_update(rss_kb, cpu_sec, faults);
 
         /* Wall-clock deadline (RLIMIT_CPU won't catch a sleeping job). */
         if (!killed_by_us && (time(NULL) - start) >= js->time_sec) {
@@ -241,6 +266,12 @@ int jobrun_execute(int sched_fd, const job_spec_t *js, const unsigned char *bina
             static char tr[64];
             snprintf(tr, sizeof tr, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
             kill_reason = tr;
+        }
+
+        if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+            kill(pid, SIGKILL);
+            killed_by_us = 1;
+            kill_reason = "Cancelled by scheduler";
         }
 
 #if defined(__APPLE__)
