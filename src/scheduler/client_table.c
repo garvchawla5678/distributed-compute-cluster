@@ -1,6 +1,7 @@
 #include "client_table.h"
 #include "job_queue.h"
 #include "worker_table.h"
+#include "deps.h"
 #include "sched_state.h"
 #include "../common/log.h"
 #include "../common/net.h"
@@ -163,9 +164,51 @@ void ct_finish_log_followers(uint64_t job_id) {
     }
 }
 
-static int parse_and_submit(const char *username, const char *payload, uint32_t len, uint64_t *out_job_id, submit_result_t *out_res) {
+/* Section 8 (and later 10/12): optional "key=value" fields after the six
+ * Milestone-1 numbers on the header line:
+ *   deps=1,2,g3   group=<id>   preempt=1
+ * Unknown keys are rejected so typos don't silently do nothing. */
+static int parse_submit_extras(const char *rest, char *deps, size_t deps_sz,
+                               int *group, int *preempt, char *err, size_t err_sz) {
+    deps[0] = '\0';
+    *group = 0;
+    *preempt = 0;
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", rest ? rest : "");
+    char *save = NULL;
+    for (char *t = strtok_r(tmp, " \t", &save); t; t = strtok_r(NULL, " \t", &save)) {
+        char *eq = strchr(t, '=');
+        if (!eq) { snprintf(err, err_sz, "Malformed submit field '%s'.", t); return -1; }
+        *eq = '\0';
+        const char *k = t, *v = eq + 1;
+        if (!strcmp(k, "deps")) {
+            if (!*v || strlen(v) >= deps_sz) { snprintf(err, err_sz, "Bad -depends-on value."); return -1; }
+            snprintf(deps, deps_sz, "%s", v);
+        } else if (!strcmp(k, "group")) {
+            char *end = NULL;
+            long g = strtol(v, &end, 10);
+            if (!*v || *end || g < 1 || g > 1000000000L) {
+                snprintf(err, err_sz, "-group needs a positive integer.");
+                return -1;
+            }
+            *group = (int)g;
+        } else if (!strcmp(k, "preempt")) {
+            *preempt = (strcmp(v, "0") != 0);
+        } else {
+            snprintf(err, err_sz, "Unknown submit option '%s'.", k);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int parse_and_submit(const char *username, const char *payload, uint32_t len,
+                            uint64_t *out_job_id, submit_result_t *out_res,
+                            job_state_t *out_state, char *info, size_t info_sz) {
     *out_job_id = 0;
     *out_res = SUBMIT_BAD_REQUEST;
+    *out_state = JOB_QUEUED;
+    info[0] = '\0';
 
     char *buf = strndup(payload ? payload : "", len);
     if (!buf) return -1;
@@ -177,7 +220,17 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
 
     int cores = -1, tsec = -1, prio = -1, gpu = 0, transfer = 0;
     long ram = -1;
-    if (sscanf(buf, "%d %ld %d %d %d %d", &cores, &ram, &tsec, &prio, &gpu, &transfer) != 6) {
+    int consumed = 0;
+    if (sscanf(buf, "%d %ld %d %d %d %d%n", &cores, &ram, &tsec, &prio, &gpu, &transfer,
+               &consumed) != 6) {
+        free(buf);
+        return -1;
+    }
+
+    char deps[400];
+    int group = 0, preempt = 0;
+    if (parse_submit_extras(buf + consumed, deps, sizeof deps, &group, &preempt,
+                            info, info_sz) != 0) {
         free(buf);
         return -1;
     }
@@ -244,8 +297,22 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
         snprintf(worker_cmd, sizeof worker_cmd, "%s", cmdline);
     }
 
-    *out_res = jq_submit(cores, (uint64_t)ram, tsec, prio, gpu, transfer,
-                         username, src_path, worker_cmd, out_job_id);
+    submit_spec_t spec;
+    memset(&spec, 0, sizeof spec);
+    spec.cores = cores;
+    spec.ram_mb = (uint64_t)ram;
+    spec.time_sec = tsec;
+    spec.prio = prio;
+    spec.gpu = gpu;
+    spec.transfer = transfer;
+    spec.username = username;
+    spec.src_path = src_path;
+    spec.cmd = worker_cmd;
+    spec.group_id = group;
+    spec.preemptible = preempt;
+    spec.depends_on = deps[0] ? deps : NULL;
+
+    *out_res = jq_submit_ex(&spec, out_job_id, out_state, info, info_sz);
     free(buf);
     return 0;
 }
@@ -434,6 +501,8 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
     send_to_slot(slot, client_id, MSG_OK, msg, (uint32_t)mn);
 
     ct_finish_log_followers((uint64_t)jid);   /* ends any `logs -f` with the footer */
+
+    deps_resolve();                           /* Section 8: cancel cascades to dependents */
 }
 
 void handle_client_session(int fd, const char *username) {
@@ -491,9 +560,13 @@ void handle_client_session(int fd, const char *username) {
                     if (wid >= 0) snprintf(wstr, sizeof wstr, "%d", wid);
                     else snprintf(wstr, sizeof wstr, "None");
 
-                    char resp[192];
+                    char resp[2048];
                     int rn = snprintf(resp, sizeof resp, "%llu %s %s %s\n",
                                       jid, osn_job_state_name(jstate), wstr, owner);
+                    /* Extra "key: value" lines (deps, group, reason); the client
+                     * prints every line after the first as-is. */
+                    if (rn > 0 && (size_t)rn < sizeof resp)
+                        rn += (int)jq_status_extra((uint64_t)jid, resp + rn, sizeof resp - (size_t)rn);
                     send_to_slot(slot, client_id, MSG_STATUS_RESP, resp, (uint32_t)rn);
                 } else {
                     char err[96];
@@ -505,21 +578,40 @@ void handle_client_session(int fd, const char *username) {
             case MSG_SUBMIT: {
                 uint64_t job_id = 0;
                 submit_result_t sres = SUBMIT_BAD_REQUEST;
-                parse_and_submit(username, (const char *)payload, len, &job_id, &sres);
+                job_state_t jst = JOB_QUEUED;
+                char info[512];
+                parse_and_submit(username, (const char *)payload, len, &job_id, &sres,
+                                 &jst, info, sizeof info);
 
-                char ack[64];
-                int an = snprintf(ack, sizeof ack, "%d %llu\n",
-                                  (int)sres, (unsigned long long)job_id);
+                /* Ack: "<result> <job_id> <STATE|ERR> [info]\n"
+                 *   0 7 QUEUED
+                 *   0 8 WAITING 1,3,5          (info = dependency ids)
+                 *   0 9 CANCELLED dependency Job 4 FAILED
+                 *   2 0 ERR Job 99 does not exist.
+                 * Older clients only read the first two numbers. */
+                char ack[640];
+                int an = snprintf(ack, sizeof ack, "%d %llu %s%s%s\n", (int)sres,
+                                  (unsigned long long)job_id,
+                                  sres == SUBMIT_OK ? osn_job_state_name(jst) : "ERR",
+                                  info[0] ? " " : "", info);
                 send_to_slot(slot, client_id, MSG_SUBMIT_ACK, ack, (uint32_t)an);
 
                 if (sres == SUBMIT_OK) {
-                    log_line("SCHEDULER", "Job %llu SUBMITTED by %s",
-                             (unsigned long long)job_id, username);
+                    if (jst == JOB_WAITING)
+                        log_line("SCHEDULER", "Job %llu SUBMITTED by %s (WAITING on %s)",
+                                 (unsigned long long)job_id, username, info);
+                    else if (jst == JOB_CANCELLED)
+                        log_line("SCHEDULER", "Job %llu SUBMITTED by %s -> CANCELLED (%s)",
+                                 (unsigned long long)job_id, username, info);
+                    else
+                        log_line("SCHEDULER", "Job %llu SUBMITTED by %s",
+                                 (unsigned long long)job_id, username);
                     sched_wakeup();
                 } else if (sres == SUBMIT_QUEUE_FULL) {
                     log_line("SCHEDULER", "Submit from '%s' rejected: QUEUE_FULL", username);
                 } else {
-                    log_line("SCHEDULER", "Submit from '%s' rejected: BAD_REQUEST", username);
+                    log_line("SCHEDULER", "Submit from '%s' rejected: %s", username,
+                             info[0] ? info : "BAD_REQUEST");
                 }
                 break;
             }

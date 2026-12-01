@@ -93,6 +93,14 @@ typedef enum {
 
 /* ---- Milestone 2, Part C payload formats (newline-delimited text) ----
  *
+ * MSG_SUBMIT      client -> scheduler
+ *     "<cores> <ram> <time> <prio> <gpu> <transfer>[ deps=1,2,g3][ group=<id>][ preempt=1]\n<cmd> <args>\n"
+ *     (Section 8: deps/group; Section 10: preempt. Unknown keys are rejected.)
+ * MSG_SUBMIT_ACK  scheduler -> client   "<result> <job_id> <STATE|ERR> [info]\n"
+ *     e.g. "0 7 QUEUED", "0 8 WAITING 1,3", "0 9 CANCELLED dependency Job 4 FAILED",
+ *          "2 0 ERR Job 99 does not exist."
+ * MSG_STATUS_RESP line 1 "<id> <STATE> <worker|None> <user>", then optional
+ *     "Waiting on: ...", "Group: N", "Preemptible: yes", "Reason: ..." lines.
  * MSG_CANCEL      client -> scheduler   "<job_id>\n"
  *                 reply: MSG_OK "Job <id> cancelled.\n" | MSG_ERROR "<reason>\n"
  * MSG_KILL_JOB    scheduler -> worker   "<job_id>\n"

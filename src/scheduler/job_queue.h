@@ -36,6 +36,12 @@ typedef struct {
      * the SIGKILL+waitpid with a MSG_JOB_RESULT, then they are released. */
     int release_pending;
 
+    /* Section 8: dependencies and groups. */
+    int group_id;          /* -group <id>; 0 = not in a group */
+    int preemptible;       /* -preemptible (Section 10 uses it) */
+    uint64_t *deps;        /* job ids this job waits for (g<id> already expanded) */
+    int ndeps;
+
     char *log_buf;
     size_t log_len;
     size_t log_cap;
@@ -51,6 +57,41 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
                           int gpu, int transfer, const char *username,
                           const char *src_path, const char *cmd,
                           uint64_t *out_job_id);
+
+/* Section 8: everything a submit can carry. */
+typedef struct {
+    int cores;
+    uint64_t ram_mb;
+    int time_sec;
+    int prio;
+    int gpu;
+    int transfer;
+    const char *username;
+    const char *src_path;
+    const char *cmd;
+    int group_id;              /* 0 = none */
+    int preemptible;
+    const char *depends_on;    /* raw "1,2,g3" from -depends-on, or NULL */
+} submit_spec_t;
+
+/* Like jq_submit, plus groups/dependencies. Caller must NOT hold g_state_mutex.
+ * On SUBMIT_OK: *out_state is QUEUED, WAITING or CANCELLED (a dependency had
+ * already failed) and `info` holds the dep list / cancel reason.
+ * On SUBMIT_BAD_REQUEST: `info` holds a human-readable reason. */
+submit_result_t jq_submit_ex(const submit_spec_t *spec, uint64_t *out_job_id,
+                             job_state_t *out_state, char *info, size_t info_sz);
+
+/* Number of jobs ever created (ids are 1..count). Caller MUST hold g_state_mutex. */
+size_t jq_job_count_locked(void);
+
+/* Section 8: 1 = every dependency COMPLETED, 0 = still waiting,
+ * -1 = a dependency FAILED / FAILED_PERMANENT / CANCELLED (*bad_id set).
+ * Caller MUST hold g_state_mutex. */
+int jq_dep_verdict_locked(const sched_job_t *job, uint64_t *bad_id);
+
+/* Extra "key: value" lines for `status` (deps, group, reason). Locks g_state_mutex.
+ * Returns bytes written (0 if the job doesn't exist). */
+size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz);
 
 /* Re-queue an existing job internally (never dropped even if queue is full).
  * Caller MUST hold g_state_mutex. */

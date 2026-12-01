@@ -215,21 +215,45 @@ static void render_status(const char *p, uint32_t len) {
     free(buf);
 }
 
+// Ack: "<result> <job_id> <STATE|ERR> [info]"  (see protocol.h)
 static void render_submit_ack(const char *p, uint32_t len) {
     char *buf = strndup(p, len);
     if (!buf) return;
-    int code = -1, job = 0;
-    sscanf(buf, "%d %d", &code, &job);
+    buf[strcspn(buf, "\r\n")] = '\0';
+    int code = -1, job = 0, n = 0;
+    char state[32] = "";
+    sscanf(buf, "%d %d %31s %n", &code, &job, state, &n);
+    const char *info = (n > 0 && (size_t)n <= strlen(buf)) ? buf + n : "";
+
     switch (code) {
         case SUBMIT_OK:
-            printf("Job submitted. Job id = %d\n", job);
+            if (!strcmp(state, "WAITING")) {
+                // "1,3,5" -> "Job 1" / "Jobs 1, 3, 5"
+                char list[600] = "";
+                size_t lo = 0;
+                int count = 0;
+                char tmp[512];
+                snprintf(tmp, sizeof tmp, "%s", info);
+                char *save = NULL;
+                for (char *t = strtok_r(tmp, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
+                    int w = snprintf(list + lo, sizeof list - lo, "%s%s", count ? ", " : "", t);
+                    if (w > 0 && (size_t)w < sizeof list - lo) lo += (size_t)w;
+                    count++;
+                }
+                printf("[Client] Job submitted (WAITING on Job%s %s).\n", count == 1 ? "" : "s", list);
+            } else if (!strcmp(state, "CANCELLED")) {
+                printf("[Client] Job submitted, but CANCELLED immediately (%s).\n", info);
+            } else {
+                printf("[Client] Job submitted.\n");
+            }
+            printf("[Client] Job ID assigned: %d\n", job);
             break;
         case SUBMIT_QUEUE_FULL:
-            printf("Submit rejected: the scheduler queue is FULL (try again "
-                "later).\n");
+            printf("Submit rejected: the scheduler queue is FULL (try again later).\n");
             break;
         case SUBMIT_BAD_REQUEST:
-            printf("Submit rejected: bad request (check flags / binary path).\n");
+            if (*info) printf("Submit rejected: %s\n", info);
+            else printf("Submit rejected: bad request (check flags / binary path).\n");
             break;
         default:
             printf("Submit response: %s\n", buf);
@@ -329,9 +353,43 @@ static void handle_message(uint32_t type, const char *p, uint32_t len) {
     }
 }
 
+// Section 8: "1,2,g3" -> each entry a positive job id or g<positive group id>.
+static int valid_dep_list(const char *v) {
+    if (!v || !*v) return 0;
+    const char *p = v;
+    while (*p) {
+        if (*p == 'g' || *p == 'G') p++;
+        if (!isdigit((unsigned char)*p)) return 0;
+        unsigned long long n = 0;
+        while (isdigit((unsigned char)*p)) {
+            n = n * 10 + (unsigned long long)(*p - '0');
+            if (n > 4000000000ULL) return 0;
+            p++;
+        }
+        if (n == 0) return 0;
+        if (*p == ',') {
+            p++;
+            if (!*p) return 0;          // trailing comma
+        } else if (*p) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int parse_pos_int(const char *s, long max, long *out) {
+    if (!s || !*s) return 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (*end || v < 1 || v > max) return 0;
+    *out = v;
+    return 1;
+}
+
 static void do_submit(int fd, char **tok, int ntok) {
     if (ntok < 2) {
-        printf("usage: submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n");
+        printf("usage: submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n"
+               "              [-depends-on <id,id,g<group>,...>] [-group <id>] [-preemptible]\n");
         prompt();
         return;
     }
@@ -339,6 +397,9 @@ static void do_submit(int fd, char **tok, int ntok) {
     const char *binary = tok[1];
     int cores = -1, tsec = -1, prio = -1, gpu = 0;
     long ram = -1;
+    const char *deps = NULL;     // Section 8
+    long group = 0;              // Section 8
+    int preemptible = 0;         // Section 10 (scheduler side is Part A)
 
     // argv for the program: token 0 is the binary; non-flag tokens are args.
     char argbuf[MAX_CMD];
@@ -356,6 +417,23 @@ static void do_submit(int fd, char **tok, int ntok) {
             prio = atoi(tok[++i]);
         } else if (!strcmp(tok[i], "-gpu") && i + 1 < ntok) {
             gpu = atoi(tok[++i]);
+        } else if (!strcmp(tok[i], "-depends-on")) {
+            if (i + 1 >= ntok || !valid_dep_list(tok[i + 1])) {
+                printf("submit error: -depends-on needs a list like 1,2,g3 "
+                       "(job ids, or g<group id>; no spaces).\n");
+                prompt();
+                return;
+            }
+            deps = tok[++i];
+        } else if (!strcmp(tok[i], "-group")) {
+            if (i + 1 >= ntok || !parse_pos_int(tok[i + 1], 1000000000L, &group)) {
+                printf("submit error: -group needs a positive integer.\n");
+                prompt();
+                return;
+            }
+            i++;
+        } else if (!strcmp(tok[i], "-preemptible")) {
+            preemptible = 1;
         } else {
             // Treating as an argument to the submitted program.
             int w = snprintf(argbuf + argoff, sizeof argbuf - argoff, "%s%s", argoff ? " " : "", tok[i]);
@@ -393,9 +471,20 @@ static void do_submit(int fd, char **tok, int ntok) {
         snprintf(token0, sizeof token0, "%s", resolved);
     }
 
-    /* Payload: line1 header, line2 "<path_or_cmd> <args...>". */
-    char payload[MAX_CMD + 128];
-    int pl = snprintf(payload, sizeof payload, "%d %ld %d %d %d %d\n%s%s%s\n", cores, ram, tsec, prio, gpu, transfer, token0, argoff ? " " : "", argbuf);
+    /* Payload: line1 header (+ optional key=value fields), line2 "<path_or_cmd> <args...>". */
+    char extras[512] = "";
+    size_t eo = 0;
+    if (deps)        eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " deps=%s", deps);
+    if (group > 0)   eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " group=%ld", group);
+    if (preemptible) eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " preempt=1");
+    if (eo >= sizeof extras) {
+        printf("submit error: -depends-on list too long.\n");
+        prompt();
+        return;
+    }
+
+    char payload[MAX_CMD + 768];
+    int pl = snprintf(payload, sizeof payload, "%d %ld %d %d %d %d%s\n%s%s%s\n", cores, ram, tsec, prio, gpu, transfer, extras, token0, argoff ? " " : "", argbuf);
     if (pl <= 0 || (size_t)pl >= sizeof payload) {
         printf("submit error: command line too long.\n");
         prompt();
@@ -482,6 +571,9 @@ static int handle_command(int fd, char *line) {
         printf("Commands:\n"
                "  nodes                          list workers\n"
                "  submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>] [args...]\n"
+               "         [-depends-on 1,2,g3]  wait for jobs / every job now in group 3\n"
+               "         [-group <id>]         put the job in a group\n"
+               "         [-preemptible]        may be killed to make room for a priority-1 job\n"
                "  status <job_id>                job state, worker, live usage\n"
                "  logs <job_id> [-f]             print output (-f: follow live, Ctrl+C to stop)\n"
                "  cancel <job_id>                cancel a queued or running job\n"

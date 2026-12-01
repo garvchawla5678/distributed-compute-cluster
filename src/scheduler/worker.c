@@ -1,6 +1,7 @@
 #include "worker_table.h"
 #include "job_queue.h"
 #include "client_table.h"
+#include "deps.h"
 #include "sched_state.h"
 #include "../common/log.h"
 #include "../common/net.h"
@@ -323,6 +324,11 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
         ct_finish_log_followers((uint64_t)jid);
     }
 
+    /* Section 8: a finished job may release (or cancel) jobs waiting on it.
+     * Called here, after the COMPLETED/FAILED event, so the owner sees
+     * "Job 1 COMPLETED" before "Job 2 moved from WAITING to QUEUED". */
+    if (valid_transition || cancel_confirmed) deps_resolve();
+
     free(buf);
 }
 
@@ -419,6 +425,7 @@ static void handle_worker_disconnect(int slot_idx, int worker_id) {
             ct_finish_log_followers(rescued[i].job_id);
         }
     }
+    if (nrescued > 0) deps_resolve();   /* Section 8: FAILED_PERMANENT breaks dependents */
 }
 
 void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {

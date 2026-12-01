@@ -89,7 +89,7 @@ sleep 8   # let both clients finish discovery + login
 echo "submit $T/ticker -cores 1 -ram 100 -time 60 -prio 2" >&3
 wait_for "$T/a.out" "Job 1 RUNNING" 10
 echo "submit $T/ticker -cores 1 -ram 100 -time 60 -prio 2" >&3   # no free core -> stays QUEUED
-wait_for "$T/a.out" "Job id = 2" 5
+wait_for "$T/a.out" "Job ID assigned: 2" 5
 echo "cancel 2" >&3
 wait_for "$T/a.out" "Job 2 cancelled" 5
 check "queued job cancelled (event)"          "$T/a.out"   "Job 2 QUEUED -> CANCELLED \(requested by mdot\)"
@@ -173,7 +173,7 @@ echo "nodes" >&3; sleep 1
 check "nodes shows DRAINING"                  "$T/c.out"   "DRAINING"
 echo "submit $T/ticker 2 -cores 1 -ram 100 -time 60 -prio 2" >&3   # must NOT go to draining worker
 sleep 2
-JOBNEW=$(grep -oE "Job id = [0-9]+" "$T/c.out" | tail -1 | grep -oE "[0-9]+")
+JOBNEW=$(grep -oE "Job ID assigned: [0-9]+" "$T/c.out" | tail -1 | grep -oE "[0-9]+")
 echo "status $JOBNEW" >&3; sleep 1
 check "new job stays QUEUED (draining worker excluded)" "$T/c.out" "Job $JOBNEW \[QUEUED\]"
 wait $W2; RC=$?
