@@ -215,7 +215,7 @@ static int cancel_pending_job(int64_t job_id) {
 
 static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t running_job_id) {
     if (type != MSG_KILL_JOB) {
-        pend_push(type, payload, len);     
+        pend_push(type, payload, len);    
         return CTL_EV_NONE;
     }
 
@@ -228,8 +228,10 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t r
     free(payload);
     int64_t jid = strtoll(idbuf, NULL, 10);
 
-    if (jid > 0 && jid == running_job_id) {
-        return CTL_EV_KILL_RUNNING;
+    (void)running_job_id;
+    if (jid > 0 && wlink_job_request_kill(jid)) {
+        log_line(t, "Job %lld killed with SIGKILL (cancel requested by scheduler).", (long long)jid);
+        return CTL_EV_NONE;
     }
     if (jid > 0 && cancel_pending_job(jid)) {
         log_line(t, "Job %lld cancelled before it started (removed from local queue).", (long long)jid);

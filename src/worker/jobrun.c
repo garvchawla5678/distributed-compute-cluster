@@ -296,7 +296,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             killed_by_us = 1;
             snprintf(timeout_reason, sizeof timeout_reason, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
             kill_reason = timeout_reason;
-            log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, timeout_reason);
+            log_line(tag, "Killed Job %lld: %s", (long long)js->job_id, timeout_reason);
         }
 
 #if defined(__APPLE__)
@@ -308,7 +308,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 kill_reason = "Memory limit exceeded";
-                log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, kill_reason);
+                log_line(tag, "Killed Job %lld: %s", (long long)js->job_id, kill_reason);
             }
         }
 #endif
