@@ -1,4 +1,5 @@
 #include "wlink.h"
+#include "../common/log.h"
 #include "../common/net.h"
 
 #include <pthread.h>
@@ -17,7 +18,7 @@ typedef struct {
     uint64_t peak_kb;
     double cpu_sec;
     unsigned long faults;
-    int cancel_requested;
+    wjob_kill_reason_t kill_reason;
 } wjob_t;
 
 static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -53,19 +54,52 @@ static int find_slot_locked(int64_t job_id) {
     return -1;
 }
 
-void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
-    pthread_mutex_lock(&g_jobs_lock);
-    int slot = -1;
+static int alloc_slot_locked(void) {
     for (int i = 0; i < MAX_WORKER_JOBS; i++) {
-        if (!g_jobs[i].active) { slot = i; break; }
+        if (!g_jobs[i].active) return i;
     }
+    return -1;
+}
+
+void wlink_job_prepare(int64_t job_id, uint64_t ram_limit_mb) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    if (slot < 0) slot = alloc_slot_locked();
     if (slot >= 0) {
         wjob_t *j = &g_jobs[slot];
         memset(j, 0, sizeof *j);
         j->active = 1;
         j->job_id = job_id;
+        j->pid = 0;
+        j->ram_limit_mb = ram_limit_mb;
+        j->kill_reason = WJOB_KILL_NONE;
+    }
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    if (slot >= 0) {
+        wjob_t *j = &g_jobs[slot];
         j->pid = pid;
         j->ram_limit_mb = ram_limit_mb;
+        if (j->kill_reason != WJOB_KILL_NONE && pid > 0) {
+            // Kill arrived right during fork(): terminate immediately.
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+        }
+    } else {
+        slot = alloc_slot_locked();
+        if (slot >= 0) {
+            wjob_t *j = &g_jobs[slot];
+            memset(j, 0, sizeof *j);
+            j->active = 1;
+            j->job_id = job_id;
+            j->pid = pid;
+            j->ram_limit_mb = ram_limit_mb;
+            j->kill_reason = WJOB_KILL_NONE;
+        }
     }
     pthread_mutex_unlock(&g_jobs_lock);
 }
@@ -98,35 +132,44 @@ void wlink_job_end(int64_t job_id) {
     pthread_mutex_unlock(&g_jobs_lock);
 }
 
-int wlink_job_request_kill(int64_t job_id) {
+int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason) {
+    if (reason == WJOB_KILL_NONE) reason = WJOB_KILL_CANCEL;
     pthread_mutex_lock(&g_jobs_lock);
     int slot = find_slot_locked(job_id);
-    int killed = 0;
+    int rc = 0;
     if (slot >= 0) {
-        g_jobs[slot].cancel_requested = 1;
+        if (g_jobs[slot].kill_reason == WJOB_KILL_NONE) {
+            g_jobs[slot].kill_reason = reason;
+        }
         if (g_jobs[slot].pid > 0) {
-            kill(-g_jobs[slot].pid, SIGKILL);   /* whole process group (job did setpgid) */
+            kill(-g_jobs[slot].pid, SIGKILL);   
             kill(g_jobs[slot].pid, SIGKILL);
-            killed = 1;
+            rc = 1;
+        } else {
+            rc = 2; 
         }
     }
     pthread_mutex_unlock(&g_jobs_lock);
-    return killed;
+    return rc;
+}
+
+wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    wjob_kill_reason_t reason = (slot >= 0) ? g_jobs[slot].kill_reason : WJOB_KILL_NONE;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return reason;
 }
 
 int wlink_job_cancel_requested(int64_t job_id) {
-    pthread_mutex_lock(&g_jobs_lock);
-    int slot = find_slot_locked(job_id);
-    int req = (slot >= 0) ? g_jobs[slot].cancel_requested : 0;
-    pthread_mutex_unlock(&g_jobs_lock);
-    return req;
+    return wlink_job_kill_reason(job_id) != WJOB_KILL_NONE;
 }
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max) {
     int n = 0;
     pthread_mutex_lock(&g_jobs_lock);
     for (int i = 0; i < MAX_WORKER_JOBS && n < max; i++) {
-        if (!g_jobs[i].active) continue;
+        if (!g_jobs[i].active || g_jobs[i].pid <= 0) continue;
         out[n].job_id  = g_jobs[i].job_id;
         out[n].rss_kb  = g_jobs[i].rss_kb;
         out[n].peak_kb = g_jobs[i].peak_kb;
@@ -154,13 +197,24 @@ int wlink_running_count(void) {
 }
 
 void wlink_kill_all(void) {
+    int64_t killed_ids[MAX_WORKER_JOBS];
+    int nkilled = 0;
+
     pthread_mutex_lock(&g_jobs_lock);
     for (int i = 0; i < MAX_WORKER_JOBS; i++) {
-        if (g_jobs[i].active && g_jobs[i].pid > 0) {
-            g_jobs[i].cancel_requested = 1;
-            kill(-g_jobs[i].pid, SIGKILL);
-            kill(g_jobs[i].pid, SIGKILL);
+        if (g_jobs[i].active) {
+            if (g_jobs[i].kill_reason == WJOB_KILL_NONE)
+                g_jobs[i].kill_reason = WJOB_KILL_CANCEL;
+            if (g_jobs[i].pid > 0) {
+                kill(-g_jobs[i].pid, SIGKILL);
+                kill(g_jobs[i].pid, SIGKILL);
+                killed_ids[nkilled++] = g_jobs[i].job_id;
+            }
         }
     }
     pthread_mutex_unlock(&g_jobs_lock);
+
+    for (int i = 0; i < nkilled; i++) {
+        log_line("WORKER", "Job %lld killed with SIGKILL (scheduler connection lost).", (long long)killed_ids[i]);
+    }
 }

@@ -1,6 +1,8 @@
+#include "../common/hash.h"
 #include "../common/log.h"
 #include "../common/net.h"
 #include "../common/protocol.h"
+#include "cache.h"
 #include "discovery.h"
 #include "sysinfo.h"
 #include "jobrun.h"
@@ -8,6 +10,7 @@
 #include "telemetry.h"
 #include "control.h"
 #include <errno.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -16,7 +19,7 @@
 #include <string.h>
 #include <unistd.h>
 
-// CLI Configuration
+/* CLI Configuration */
 typedef struct {
     int have_fallback;
     char fb_ip[64];
@@ -34,8 +37,8 @@ static void usage(const char *prog) {
 static int parse_args(int argc, char **argv, worker_cfg_t *c) {
     memset(c, 0, sizeof *c);
     c->discovery_port = DEFAULT_DISCOVERY_PORT;
-    c->cores = -1;        
-    c->ram_mb = 0;        
+    c->cores = -1;
+    c->ram_mb = 0;
 
     int i = 1;
     if (i < argc && argv[i][0] != '-') {
@@ -49,7 +52,6 @@ static int parse_args(int argc, char **argv, worker_cfg_t *c) {
             fprintf(stderr, "error: scheduler_ip given without a port\n");
             return -1;
         }
-
     }
 
     for (; i < argc; i++) {
@@ -87,7 +89,6 @@ static void clamp_resources(worker_cfg_t *c) {
     }
 }
 
-// Connection
 static int connect_and_register(const worker_cfg_t *c, int *worker_id) {
     char ip[64];
     uint16_t port;
@@ -134,6 +135,20 @@ static int connect_and_register(const worker_cfg_t *c, int *worker_id) {
     return fd;
 }
 
+static int parse_hex64(const char *s, char out[HASH_HEX_LEN + 1]) {
+    if (!s) return -1;
+    for (int i = 0; i < HASH_HEX_LEN; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= '0' && c <= '9') out[i] = (char)c;
+        else if (c >= 'a' && c <= 'f') out[i] = (char)c;
+        else if (c >= 'A' && c <= 'F') out[i] = (char)(c - 'A' + 'a');
+        else return -1;
+    }
+    if (s[HASH_HEX_LEN] != '\0') return -1;
+    out[HASH_HEX_LEN] = '\0';
+    return 0;
+}
+
 static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     memset(js, 0, sizeof *js);
     char *buf = strndup(payload, len);
@@ -145,45 +160,89 @@ static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     char *cmdline = nl + 1;
 
     long long jid; int cores, tsec, prio, gpu, transfer; unsigned long long ram;
-    if (sscanf(buf, "%lld %d %llu %d %d %d %d", &jid, &cores, &ram, &tsec, &prio, &gpu, &transfer) != 7) {
+    int off = 0;
+    if (sscanf(buf, "%lld %d %llu %d %d %d %d%n", &jid, &cores, &ram, &tsec, &prio, &gpu, &transfer, &off) != 7) {
+        free(buf);
+        return -1;
+    }
+    if (transfer < 0 || transfer > 2) {
         free(buf);
         return -1;
     }
     js->job_id = jid; js->cores = cores; js->ram_mb = ram;
     js->time_sec = tsec; js->prio = prio; js->gpu = gpu; js->transfer = transfer;
 
+    const char *rest = buf + off;
+    while (*rest == ' ' || *rest == '\t') rest++;
+    if (*rest != '\0') {
+        char htok[128];
+        int hlen = 0;
+        while (rest[hlen] && rest[hlen] != ' ' && rest[hlen] != '\t' && hlen < (int)sizeof htok - 1) {
+            htok[hlen] = rest[hlen];
+            hlen++;
+        }
+        htok[hlen] = '\0';
+        if (parse_hex64(htok, js->hash) == 0) {
+            js->has_hash = 1;
+        }
+    }
+    if (js->transfer == 2 && !js->has_hash) {
+        free(buf);
+        return -1;
+    }
+
     /* Second line: whitespace-separated argv. */
     char *cnl = strchr(cmdline, '\n');
     if (cnl) *cnl = '\0';
 
     int cap = 8;
-    js->argv = calloc(cap, sizeof(char *));
+    js->argv = calloc((size_t)cap, sizeof(char *));
+    if (!js->argv) { free(buf); return -1; }
     js->argc = 0;
     char *save = NULL;
     for (char *tok = strtok_r(cmdline, " \t", &save); tok; tok = strtok_r(NULL, " \t", &save)) {
         if (js->argc + 1 >= cap) {
             cap *= 2;
-            js->argv = realloc(js->argv, cap * sizeof(char *));
+            char **tmp = realloc(js->argv, (size_t)cap * sizeof(char *));
+            if (!tmp) {
+                jobrun_free_argv(js);
+                free(buf);
+                return -1;
+            }
+            js->argv = tmp;
         }
         js->argv[js->argc++] = strdup(tok);
     }
     js->argv[js->argc] = NULL;
     free(buf);
-    return (js->argc > 0) ? 0 : -1;
+    if (js->argc == 0) {
+        jobrun_free_argv(js);
+        return -1;
+    }
+    return 0;
 }
 
-// Context handed to a per-job thread.
+/* Context handed to a per-job thread. */
 typedef struct {
     job_spec_t js;
     unsigned char *bin;
     size_t binlen;
     int is_root;
     int worker_id;
+    int cache_pinned;
+    char cache_hash[HASH_HEX_LEN + 1];
+    char cached_path[PATH_MAX];
 } job_ctx_t;
 
 static void *job_thread(void *arg) {
     job_ctx_t *ctx = (job_ctx_t *)arg;
-    jobrun_execute(&ctx->js, ctx->bin, ctx->binlen, ctx->is_root, ctx->worker_id);
+    int rc = jobrun_execute(&ctx->js, ctx->bin, ctx->binlen, ctx->cached_path[0] ? ctx->cached_path : NULL, ctx->is_root, ctx->worker_id);
+    if (rc == -2 && ctx->js.transfer == 2 && ctx->cache_pinned) {
+        cache_report_miss(ctx->worker_id, ctx->js.job_id, ctx->cache_hash);
+    } else if (ctx->cache_pinned) {
+        cache_release(ctx->worker_id, ctx->cache_hash);
+    }
+    wlink_job_end(ctx->js.job_id);
     wlink_job_accepted(-1);
     jobrun_free_argv(&ctx->js);
     free(ctx->bin);
@@ -205,7 +264,9 @@ static int serve(int fd, int worker_id, int is_root) {
             return SERVE_LOST;
         }
         if (!ctl_has_pending()) {
-            if (ctl_draining() && wlink_running_count() == 0 && ctl_wait(-1, OUTPUT_POLL_MS) == CTL_EV_NONE && !ctl_has_pending() && wlink_running_count() == 0) {
+            if (ctl_draining() && wlink_running_count() == 0 &&
+                ctl_wait(-1, OUTPUT_POLL_MS) == CTL_EV_NONE &&
+                !ctl_has_pending() && wlink_running_count() == 0) {
                 log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
                 return SERVE_DRAINED;
             }
@@ -232,7 +293,7 @@ static int serve(int fd, int worker_id, int is_root) {
 
                 unsigned char *bin = NULL;
                 size_t binlen = 0;
-                if (js.transfer) {
+                if (js.transfer == 1) {
                     uint32_t t2, l2;
                     void *p2 = NULL;
                     if (ctl_next_msg(&t2, &p2, &l2) != 0 || t2 != MSG_BINARY_CHUNK) {
@@ -244,27 +305,68 @@ static int serve(int fd, int worker_id, int is_root) {
                     }
 
                     char *hdr_end = memchr(p2, '\n', l2);
-                    if (hdr_end) {
-                        size_t off = (size_t)(hdr_end - (char *)p2) + 1;
-                        binlen = l2 - off;
-                        bin = malloc(binlen ? binlen : 1);
-                        if (bin) memcpy(bin, (char *)p2 + off, binlen);
+                    if (!hdr_end) {
+                        log_line(tag, "Malformed binary chunk for job %lld.", (long long)js.job_id);
+                        free(p2);
+                        jobrun_free_argv(&js);
+                        break;
                     }
+                    size_t off = (size_t)(hdr_end - (char *)p2) + 1;
+                    binlen = l2 - off;
+                    bin = malloc(binlen ? binlen : 1);
+                    if (!bin) {
+                        free(p2);
+                        jobrun_free_argv(&js);
+                        break;
+                    }
+                    if (binlen > 0) memcpy(bin, (char *)p2 + off, binlen);
                     free(p2);
                 }
 
-                job_ctx_t *ctx = malloc(sizeof *ctx);
-                if (!ctx) { free(bin); jobrun_free_argv(&js); break; }
-                ctx->js = js;        
-                ctx->bin = bin;     
+                wlink_job_accepted(+1);
+
+                int cache_pinned = 0;
+                char cache_hash[HASH_HEX_LEN + 1] = "";
+                char cached_path[PATH_MAX] = "";
+
+                if (js.transfer == 1) {
+                    if (cache_store(worker_id, js.argv[0], js.has_hash ? js.hash : NULL, bin, binlen, cache_hash, sizeof cache_hash, cached_path, sizeof cached_path) == 0) {
+                        cache_pinned = 1;
+                    }
+                } else if (js.transfer == 2) {
+                    if (cache_acquire(worker_id, js.job_id, js.hash, cached_path, sizeof cached_path) != 0) {
+                        wlink_job_accepted(-1);
+                        jobrun_free_argv(&js);
+                        break;
+                    }
+                    snprintf(cache_hash, sizeof cache_hash, "%s", js.hash);
+                    cache_pinned = 1;
+                }
+
+                job_ctx_t *ctx = calloc(1, sizeof *ctx);
+                if (!ctx) {
+                    if (cache_pinned) cache_release(worker_id, cache_hash);
+                    wlink_job_accepted(-1);
+                    free(bin);
+                    jobrun_free_argv(&js);
+                    break;
+                }
+                ctx->js = js;
+                ctx->bin = bin;
                 ctx->binlen = binlen;
                 ctx->is_root = is_root;
                 ctx->worker_id = worker_id;
+                ctx->cache_pinned = cache_pinned;
+                snprintf(ctx->cache_hash, sizeof ctx->cache_hash, "%s", cache_hash);
+                snprintf(ctx->cached_path, sizeof ctx->cached_path, "%s", cached_path);
+
+                wlink_job_prepare(js.job_id, js.ram_mb);
                 pthread_t jt;
-                wlink_job_accepted(+1);
                 if (pthread_create(&jt, NULL, job_thread, ctx) == 0) {
                     pthread_detach(jt);
                 } else {
+                    wlink_job_end(js.job_id);
+                    if (cache_pinned) cache_release(worker_id, cache_hash);
                     wlink_job_accepted(-1);
                     log_line(tag, "Could not start job thread.");
                     jobrun_free_argv(&js);
@@ -326,39 +428,54 @@ int main(int argc, char **argv) {
         ctl_service();
         if (ctl_draining()) {
             log_line("WORKER", "Drain requested while not connected; nothing to finish. Exiting.");
+            cache_shutdown();
             return 0;
         }
 
         int worker_id = 0;
         int fd = connect_and_register(&cfg, &worker_id);
         if (fd < 0) {
-            if (!cfg.have_fallback) return 1;   /* nothing to retry against */
+            if (!cfg.have_fallback) {
+                cache_shutdown();
+                return 1;   
+            }
             log_line("WORKER", "Retrying connection in 2s...");
             sleep(2);
             continue;
         }
 
         wlink_set_fd(fd);
+        cache_on_connect(worker_id);
+
         g_hb_run = 1;
         pthread_t hb;
         int hb_ok = (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0);
 
         int rc = serve(fd, worker_id, is_root);
 
-        g_hb_run = 0;                 // heartbeats kept going during the drain 
+        g_hb_run = 0;                
         if (hb_ok) pthread_join(hb, NULL);
         wlink_kill_all();
         wlink_set_fd(-1);
         ctl_set_connection(-1, worker_id);
         close(fd);
 
-        if (rc == SERVE_DRAINED) return 0;
+        if (rc == SERVE_DRAINED) {
+            cache_shutdown();
+            return 0;
+        }
         if (ctl_draining()) {
             log_line("WORKER", "Connection lost while draining. Exiting.");
+            cache_shutdown();
             return 0;
         }
 
+        // Give killed job threads a brief window to reap children & release cache pins. 
+        for (int w = 0; w < 50 && wlink_running_count() > 0; w++) {
+            usleep(20 * 1000);
+        }
+
         log_line("WORKER", "Disconnected. Killing running jobs and re-registering as a new worker...");
-        sleep(1);  
+        sleep(1);
     }
 }

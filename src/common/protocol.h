@@ -14,6 +14,10 @@
 #define MAX_CMD                1024    // submitted command/args
 #define MAX_MSG                (1<<20) // 1 MiB max single framed message 
 
+#define HASH_HEX_LEN           64      
+#define DEFAULT_CACHE_DIR      "cache" 
+#define DEFAULT_CACHE_SIZE_MB  512    
+
 // job states
 typedef enum {
     JOB_QUEUED = 0,       // waiting for a worker with free resources        
@@ -61,6 +65,9 @@ typedef enum {
     MSG_LOGS_CHUNK        = 27,  // scheduler -> client: output bytes        
     MSG_LOGS_END          = 28,  // scheduler -> client: footer/end of logs  
     MSG_CANCEL            = 29,  // client -> scheduler: job id     
+    MSG_CRONS_REQ         = 30,  // client -> scheduler: (empty) list crons (§12)
+    MSG_CRONS_RESP        = 31,  // scheduler -> client: cron template lines (§12)
+    MSG_CANCEL_CRON       = 32,  // client -> scheduler: "<template_id>\n" (§12)
 
     // asynchronous push to the submitting client
     MSG_EVENT             = 40,  // scheduler -> client: "[Event] ..." line 
@@ -71,8 +78,10 @@ typedef enum {
     MSG_JOB_OUTPUT        = 52,  // worker -> scheduler: output.log bytes    
     MSG_JOB_RESULT        = 53,  // worker -> scheduler: completed/failed    
     MSG_HEARTBEAT         = 54,  // worker -> scheduler
-    MSG_KILL_JOB          = 55,  // scheduler -> worker: "<job_id>\n" -> SIGKILL + reap that job
+    MSG_KILL_JOB          = 55,  // scheduler -> worker: "<job_id>[ PREEMPT| CANCEL]\n"
     MSG_WORKER_DRAIN      = 56,  // worker -> scheduler: (empty) "I am DRAINING" (Section 9)
+    MSG_CACHE_INVENTORY   = 57,  // worker -> scheduler: "<count>\n<hash1>\n..." (§13)
+    MSG_CACHE_MISS        = 58,  // worker -> scheduler: "<job_id> <hash>\n" (§13)
 
     MSG_ERROR             = 90, 
     MSG_OK                = 91   
@@ -88,7 +97,8 @@ typedef enum {
 typedef enum {
     RESULT_COMPLETED = 0,
     RESULT_FAILED,
-    RESULT_CANCELLED      // worker killed it because the scheduler sent MSG_KILL_JOB (5C)
+    RESULT_CANCELLED,      // worker killed it because the scheduler sent MSG_KILL_JOB (5C)
+    RESULT_PREEMPTED       // worker killed it because the scheduler sent MSG_KILL_JOB PREEMPT
 } job_result_t;
 
 static inline const char *osn_job_state_name(job_state_t s) {

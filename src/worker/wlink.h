@@ -16,6 +16,12 @@
 
 #define MAX_WORKER_JOBS 64
 
+typedef enum {
+    WJOB_KILL_NONE = 0,
+    WJOB_KILL_CANCEL = 1,
+    WJOB_KILL_PREEMPT = 2
+} wjob_kill_reason_t;
+
 typedef struct {
     int64_t       job_id;
     uint64_t      rss_kb;
@@ -29,16 +35,20 @@ void wlink_set_fd(int fd);
 int wlink_send(uint32_t type, const void *payload, uint32_t len); 
 
 /* Current-job registry (one job at a time). */
+void wlink_job_prepare(int64_t job_id, uint64_t ram_limit_mb);
 void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb);
 void wlink_job_update(int64_t job_id, uint64_t rss_kb, double cpu_sec, unsigned long faults);
-uint64_t wlink_job_peak(int64_t job_id);   
+uint64_t wlink_job_peak(int64_t job_id);
 void wlink_job_end(int64_t job_id); 
 
-/* Cancellation (Section 5C). wlink_job_request_kill() flags the job as
- cancelled and SIGKILLs its process; returns 1 if the job was found & killed,
- 0 otherwise. The job's own thread observes wlink_job_cancel_requested() and
- reports the job as CANCELLED. */
-int wlink_job_request_kill(int64_t job_id);
+/* Cancellation & preemption (Sections 5C & 10).
+ wlink_job_request_kill() records the kill reason and SIGKILLs the job's
+ process group + pid if already forked. Returns:
+   1 if running process was SIGKILLed,
+   2 if flagged while job was still staging before fork(),
+   0 if job_id was not found. */
+int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason);
+wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id);
 int wlink_job_cancel_requested(int64_t job_id);
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max);

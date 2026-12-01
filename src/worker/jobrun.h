@@ -1,25 +1,31 @@
 #ifndef WORKER_JOBRUN_H
 #define WORKER_JOBRUN_H
 
+#include "../common/hash.h"
 #include <stdint.h>
 #include <sys/types.h>
 
 typedef struct {
     int64_t job_id;
-    int cores;        // scheduler bookkeeping only (not enforced) 
-    uint64_t ram_mb;       
-    int time_sec;     
-    int prio;         
-    int gpu;          // bookkeeping only 
-    int transfer;     // 1 = binary shipped; 0 = PATH command by name 
+    int cores;       
+    uint64_t ram_mb;
+    int time_sec;
+    int prio;
+    int gpu;         
+    int transfer;     /* 0 = PATH cmd, 1 = binary shipped, 2 = cache hit */
+    int has_hash;
+    char hash[HASH_HEX_LEN + 1];
     int argc;
-    char **argv;           /* heap-allocated; free with jobrun_free_argv */
+    char **argv;
 } job_spec_t;
 
 void jobrun_free_argv(job_spec_t *js);
 
-/* Returns 0 on a clean run (regardless of the job's own success/failure),
- -1 only on a worker-side error that prevented running the job. */
-int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, int is_root, int worker_id);
+/* Returns:
+   0 on a clean run (regardless of the job's own success/failure),
+  -1 on a worker-side error that prevented running the job (MSG_JOB_RESULT sent),
+  -2 if transfer=2 cached file vanished before staging (no MSG_JOB_RESULT sent;
+     caller drops cache entry and emits MSG_CACHE_MISS). */
+int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, const char *cached_path, int is_root, int worker_id);
 
 #endif
