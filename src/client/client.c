@@ -213,6 +213,28 @@ static void render_status(const char *p, uint32_t len) {
     free(buf);
 }
 
+// Section 12: "<tid> <every> <runs> <user> <ACTIVE|CANCELLED> <command...>" per line
+static void render_crons(const char *p, uint32_t len) {
+    char *buf = strndup(p ? p : "", len);
+    if (!buf) return;
+    printf("--- Cron Templates ---\n");
+    printf("%-4s %-8s %-6s %-12s %-10s %s\n", "ID", "Every", "Runs", "User", "Status", "Command");
+    int rows = 0;
+    char *save = NULL;
+    for (char *ln = strtok_r(buf, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        unsigned long long tid = 0, runs = 0;
+        int every = 0, n = 0;
+        char user[MAX_NAME] = "", st[16] = "";
+        if (sscanf(ln, "%llu %d %llu %63s %15s %n", &tid, &every, &runs, user, st, &n) < 5) continue;
+        char evs[16];
+        snprintf(evs, sizeof evs, "%ds", every);
+        printf("%-4llu %-8s %-6llu %-12s %-10s %s\n", tid, evs, runs, user, st, ln + n);
+        rows++;
+    }
+    if (rows == 0) printf("(no cron templates)\n");
+    free(buf);
+}
+
 // Ack: "<result> <job_id> <STATE|ERR> [info]"  (see protocol.h)
 static void render_submit_ack(const char *p, uint32_t len) {
     char *buf = strndup(p, len);
@@ -225,6 +247,14 @@ static void render_submit_ack(const char *p, uint32_t len) {
 
     switch (code) {
         case SUBMIT_OK:
+            if (!strcmp(state, "CRON")) {           // Section 12: "0 0 CRON <tid> <every>"
+                unsigned long long tid = 0;
+                long ev = 0;
+                sscanf(info, "%llu %ld", &tid, &ev);
+                printf("[Client] Recurring job registered (every %lds).\n", ev);
+                printf("[Client] Template ID assigned: %llu\n", tid);
+                break;
+            }
             if (!strcmp(state, "WAITING")) {
                 // "1,3,5" -> "Job 1" / "Jobs 1, 3, 5"
                 char list[600] = "";
@@ -332,6 +362,11 @@ static void handle_message(uint32_t type, const char *p, uint32_t len) {
         case MSG_LOGS_END:
             render_logs_end(p, len);
             break;
+        case MSG_CRONS_RESP:
+            async_nl();
+            render_crons(p, len);
+            prompt();
+            break;
         case MSG_OK:
             if (len > 0) {
                 async_nl();
@@ -387,7 +422,7 @@ static int parse_pos_int(const char *s, long max, long *out) {
 static void do_submit(int fd, char **tok, int ntok) {
     if (ntok < 2) {
         printf("usage: submit <binary> -cores <n> -ram <MB> -time <sec> -prio <1-3> [-gpu <n>]\n"
-               "              [-depends-on <id,id,g<group>,...>] [-group <id>] [-preemptible]\n");
+               "              [-depends-on <id,id,g<group>,...>] [-group <id>] [-preemptible] [-every <sec>]\n");
         prompt();
         return;
     }
@@ -398,6 +433,7 @@ static void do_submit(int fd, char **tok, int ntok) {
     const char *deps = NULL;     // Section 8
     long group = 0;              // Section 8
     int preemptible = 0;         // Section 10 (scheduler side is Part A)
+    long every = 0;              // Section 12
 
     // argv for the program: token 0 is the binary; non-flag tokens are args.
     char argbuf[MAX_CMD];
@@ -432,11 +468,24 @@ static void do_submit(int fd, char **tok, int ntok) {
             i++;
         } else if (!strcmp(tok[i], "-preemptible")) {
             preemptible = 1;
+        } else if (!strcmp(tok[i], "-every")) {
+            if (i + 1 >= ntok || !parse_pos_int(tok[i + 1], 31536000L, &every)) {
+                printf("submit error: -every needs a positive number of seconds.\n");
+                prompt();
+                return;
+            }
+            i++;
         } else {
             // Treating as an argument to the submitted program.
             int w = snprintf(argbuf + argoff, sizeof argbuf - argoff, "%s%s", argoff ? " " : "", tok[i]);
             if (w > 0 && (size_t)w < sizeof argbuf - argoff) argoff += (size_t)w;
         }
+    }
+
+    if (every > 0 && deps) {
+        printf("submit error: -every can't be combined with -depends-on.\n");
+        prompt();
+        return;
     }
 
     if (cores < 1 || ram < 1 || tsec < 1 || prio < 1 || prio > 3) {
@@ -475,6 +524,7 @@ static void do_submit(int fd, char **tok, int ntok) {
     if (deps)        eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " deps=%s", deps);
     if (group > 0)   eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " group=%ld", group);
     if (preemptible) eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " preempt=1");
+    if (every > 0)   eo += (size_t)snprintf(extras + eo, sizeof extras - eo, " every=%ld", every);
     if (eo >= sizeof extras) {
         printf("submit error: -depends-on list too long.\n");
         prompt();
@@ -565,6 +615,22 @@ static int handle_command(int fd, char *line) {
             }
             // Reply (MSG_OK / MSG_ERROR) and the [Event] arrive asynchronously.
         }
+    } else if (!strcmp(tok[0], "crons")) {           // Section 12
+        if (send_msg(fd, MSG_CRONS_REQ, NULL, 0) != 0) {
+            printf("crons: failed to send request.\n");
+            prompt();
+        }
+    } else if (!strcmp(tok[0], "cancel-cron")) {     // Section 12
+        int tid = (ntok == 2) ? parse_job_id(tok[1]) : -1;
+        if (tid < 0) { printf("usage: cancel-cron <template_id>\n"); prompt(); }
+        else {
+            char req[32];
+            int n = snprintf(req, sizeof req, "%d\n", tid);
+            if (send_msg(fd, MSG_CANCEL_CRON, req, (uint32_t)n) != 0) {
+                printf("cancel-cron: failed to send request.\n");
+                prompt();
+            }
+        }
     } else if (!strcmp(tok[0], "help")) {
         printf("Commands:\n"
                "  nodes                          list workers\n"
@@ -572,9 +638,12 @@ static int handle_command(int fd, char *line) {
                "         [-depends-on 1,2,g3]  wait for jobs / every job now in group 3\n"
                "         [-group <id>]         put the job in a group\n"
                "         [-preemptible]        may be killed to make room for a priority-1 job\n"
+               "         [-every <sec>]        recurring: register a template, a new copy every <sec>\n"
                "  status <job_id>                job state, worker, live usage\n"
                "  logs <job_id> [-f]             print output (-f: follow live, Ctrl+C to stop)\n"
                "  cancel <job_id>                cancel a queued or running job\n"
+               "  crons                          list recurring-job templates\n"
+               "  cancel-cron <template_id>      stop future copies of a template\n"
                "  quit                           exit\n");
         prompt();
     } else {

@@ -2,6 +2,7 @@
 #include "job_queue.h"
 #include "worker_table.h"
 #include "deps.h"
+#include "cron.h"
 #include "sched_state.h"
 #include "../common/log.h"
 #include "../common/net.h"
@@ -169,10 +170,12 @@ void ct_finish_log_followers(uint64_t job_id) {
  *   deps=1,2,g3   group=<id>   preempt=1
  * Unknown keys are rejected so typos don't silently do nothing. */
 static int parse_submit_extras(const char *rest, char *deps, size_t deps_sz,
-                               int *group, int *preempt, char *err, size_t err_sz) {
+                               int *group, int *preempt, int *every,
+                               char *err, size_t err_sz) {
     deps[0] = '\0';
     *group = 0;
     *preempt = 0;
+    *every = 0;
     char tmp[512];
     snprintf(tmp, sizeof tmp, "%s", rest ? rest : "");
     char *save = NULL;
@@ -194,6 +197,14 @@ static int parse_submit_extras(const char *rest, char *deps, size_t deps_sz,
             *group = (int)g;
         } else if (!strcmp(k, "preempt")) {
             *preempt = (strcmp(v, "0") != 0);
+        } else if (!strcmp(k, "every")) {          /* Section 12 */
+            char *end = NULL;
+            long e = strtol(v, &end, 10);
+            if (!*v || *end || e < 1 || e > 31536000L) {
+                snprintf(err, err_sz, "-every needs a positive number of seconds.");
+                return -1;
+            }
+            *every = (int)e;
         } else {
             snprintf(err, err_sz, "Unknown submit option '%s'.", k);
             return -1;
@@ -204,7 +215,10 @@ static int parse_submit_extras(const char *rest, char *deps, size_t deps_sz,
 
 static int parse_and_submit(const char *username, const char *payload, uint32_t len,
                             uint64_t *out_job_id, submit_result_t *out_res,
-                            job_state_t *out_state, char *info, size_t info_sz) {
+                            job_state_t *out_state, char *info, size_t info_sz,
+                            uint64_t *out_cron_tid, int *out_every) {
+    *out_cron_tid = 0;
+    *out_every = 0;
     *out_job_id = 0;
     *out_res = SUBMIT_BAD_REQUEST;
     *out_state = JOB_QUEUED;
@@ -228,8 +242,8 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
     }
 
     char deps[400];
-    int group = 0, preempt = 0;
-    if (parse_submit_extras(buf + consumed, deps, sizeof deps, &group, &preempt,
+    int group = 0, preempt = 0, every = 0;
+    if (parse_submit_extras(buf + consumed, deps, sizeof deps, &group, &preempt, &every,
                             info, info_sz) != 0) {
         free(buf);
         return -1;
@@ -311,6 +325,20 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
     spec.group_id = group;
     spec.preemptible = preempt;
     spec.depends_on = deps[0] ? deps : NULL;
+
+    if (every > 0) {
+        /* Section 12: register a template instead of a job. */
+        uint64_t tid = 0;
+        if (cron_register(&spec, every, &tid, info, info_sz) != 0) {
+            *out_res = SUBMIT_BAD_REQUEST;
+        } else {
+            *out_res = SUBMIT_OK;
+            *out_cron_tid = tid;
+            *out_every = every;
+        }
+        free(buf);
+        return 0;
+    }
 
     *out_res = jq_submit_ex(&spec, out_job_id, out_state, info, info_sz);
     free(buf);
@@ -572,8 +600,20 @@ void handle_client_session(int fd, const char *username) {
                 submit_result_t sres = SUBMIT_BAD_REQUEST;
                 job_state_t jst = JOB_QUEUED;
                 char info[512];
+                uint64_t cron_tid = 0;
+                int every = 0;
                 parse_and_submit(username, (const char *)payload, len, &job_id, &sres,
-                                 &jst, info, sizeof info);
+                                 &jst, info, sizeof info, &cron_tid, &every);
+
+                if (sres == SUBMIT_OK && cron_tid > 0) {
+                    /* Section 12 ack: "0 0 CRON <tid> <every>", then the first copy. */
+                    char cack[96];
+                    int cn = snprintf(cack, sizeof cack, "%d 0 CRON %llu %d\n", (int)SUBMIT_OK,
+                                      (unsigned long long)cron_tid, every);
+                    send_to_slot(slot, client_id, MSG_SUBMIT_ACK, cack, (uint32_t)cn);
+                    cron_tick();                       /* first copy goes in immediately */
+                    break;
+                }
 
                 /* Ack: "<result> <job_id> <STATE|ERR> [info]\n"
                  *   0 7 QUEUED
@@ -613,6 +653,30 @@ void handle_client_session(int fd, const char *username) {
             case MSG_CANCEL:
                 handle_cancel_request(slot, client_id, username, (const char *)payload, len);
                 break;
+            case MSG_CRONS_REQ: {                       /* Section 12 */
+                char *cbuf = NULL;
+                uint32_t clen = 0;
+                if (cron_format_list(&cbuf, &clen) == 0) {
+                    send_to_slot(slot, client_id, MSG_CRONS_RESP, cbuf, clen);
+                    free(cbuf);
+                }
+                break;
+            }
+            case MSG_CANCEL_CRON: {                     /* Section 12 */
+                char *cb = strndup(payload ? (const char *)payload : "", len);
+                char *end = NULL;
+                unsigned long long tid = cb ? strtoull(cb, &end, 10) : 0;
+                int ok_id = cb && end != cb && (*end == '\0' || *end == '\n') && tid > 0;
+                free(cb);
+                char m[256];
+                int rc = -1;
+                if (!ok_id) snprintf(m, sizeof m, "Usage: cancel-cron <template_id>");
+                else rc = cron_cancel((uint64_t)tid, username, m, sizeof m);
+                size_t ml = strlen(m);
+                if (ml + 1 < sizeof m) { m[ml++] = '\n'; m[ml] = '\0'; }
+                send_to_slot(slot, client_id, rc == 0 ? MSG_OK : MSG_ERROR, m, (uint32_t)ml);
+                break;
+            }
             default:
                 break;
         }

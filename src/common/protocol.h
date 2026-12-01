@@ -61,6 +61,9 @@ typedef enum {
     MSG_LOGS_CHUNK        = 27,  // scheduler -> client: output bytes        
     MSG_LOGS_END          = 28,  // scheduler -> client: footer/end of logs  
     MSG_CANCEL            = 29,  // client -> scheduler: job id     
+    MSG_CRONS_REQ         = 30,  // client -> scheduler: list cron templates (Section 12)
+    MSG_CRONS_RESP        = 31,  // scheduler -> client: one line per template
+    MSG_CANCEL_CRON       = 32,  // client -> scheduler: "<template_id>\n"
 
     // asynchronous push to the submitting client
     MSG_EVENT             = 40,  // scheduler -> client: "[Event] ..." line 
@@ -94,11 +97,14 @@ typedef enum {
 /* ---- Milestone 2, Part C payload formats (newline-delimited text) ----
  *
  * MSG_SUBMIT      client -> scheduler
- *     "<cores> <ram> <time> <prio> <gpu> <transfer>[ deps=1,2,g3][ group=<id>][ preempt=1]\n<cmd> <args>\n"
- *     (Section 8: deps/group; Section 10: preempt. Unknown keys are rejected.)
+ *     "<cores> <ram> <time> <prio> <gpu> <transfer>[ deps=1,2,g3][ group=<id>][ preempt=1][ every=<sec>]\n<cmd> <args>\n"
+ *     (Section 8: deps/group; 10: preempt; 12: every. Unknown keys are rejected.)
  * MSG_SUBMIT_ACK  scheduler -> client   "<result> <job_id> <STATE|ERR> [info]\n"
  *     e.g. "0 7 QUEUED", "0 8 WAITING 1,3", "0 9 CANCELLED dependency Job 4 FAILED",
  *          "2 0 ERR Job 99 does not exist."
+ *     -every registers a template instead: "0 0 CRON <template_id> <every>"
+ * MSG_CRONS_RESP  "<tid> <every> <runs> <user> <ACTIVE|CANCELLED> <command...>\n" per template
+ * MSG_CANCEL_CRON "<tid>\n" -> MSG_OK "<message>" | MSG_ERROR "<reason>"
  * MSG_STATUS_RESP line 1 "<id> <STATE> <worker|None> <user>", then optional
  *     "Waiting on: ...", "Group: N", "Preemptible: yes", "Reason: ..." lines.
  * MSG_CANCEL      client -> scheduler   "<job_id>\n"
