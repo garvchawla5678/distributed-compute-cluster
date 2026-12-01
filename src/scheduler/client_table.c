@@ -105,10 +105,47 @@ void ct_forward_log_chunk(uint64_t job_id, const char *payload, uint32_t len) {
     }
 }
 
+void ct_append_and_forward(uint64_t job_id, const char *payload, uint32_t len) {
+    if (!payload || len == 0) return;
+    const char *nl = memchr(payload, '\n', len);
+    if (!nl) return;
+    const char *data = nl + 1;
+    size_t dlen = len - (size_t)(data - payload);
+    if (dlen == 0) return;
+
+    int slots[MAX_CLIENTS];
+    int cids[MAX_CLIENTS];
+    int count = 0;
+
+    /* Lock order everywhere: g_state_mutex -> g_clients_mutex -> client send_mutex. */
+    pthread_mutex_lock(&g_state_mutex);
+    jq_append_log_locked(job_id, data, dlen);
+    pthread_mutex_lock(&g_clients_mutex);
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_clients[i].in_use && g_clients[i].following_job_id == job_id) {
+            slots[count] = i;
+            cids[count] = g_clients[i].client_id;
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&g_clients_mutex);
+    pthread_mutex_unlock(&g_state_mutex);
+
+    for (int i = 0; i < count; i++) {
+        send_to_slot(slots[i], cids[i], MSG_LOGS_CHUNK, payload, len);
+    }
+}
+
 void ct_finish_log_followers(uint64_t job_id) {
     int slots[MAX_CLIENTS];
     int cids[MAX_CLIENTS];
     int count = 0;
+
+    job_state_t st = JOB_COMPLETED;
+    jq_get_status(job_id, &st, NULL, NULL, 0);
+    char endmsg[64];
+    int elen = snprintf(endmsg, sizeof endmsg, "%llu %s\n",
+                        (unsigned long long)job_id, osn_job_state_name(st));
 
     pthread_mutex_lock(&g_clients_mutex);
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -122,7 +159,7 @@ void ct_finish_log_followers(uint64_t job_id) {
     pthread_mutex_unlock(&g_clients_mutex);
 
     for (int i = 0; i < count; i++) {
-        send_to_slot(slots[i], cids[i], MSG_LOGS_END, NULL, 0);
+        send_to_slot(slots[i], cids[i], MSG_LOGS_END, endmsg, (uint32_t)elen);
     }
 }
 
@@ -213,13 +250,22 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
     return 0;
 }
 
-static void handle_logs_request(int slot, int client_id, const char *username,
-                                const char *payload, uint32_t len) {
+/* Send while the caller ALREADY holds g_clients[slot].send_mutex. */
+static int send_to_slot_held(int slot, int client_id, uint32_t type,
+                             const void *payload, uint32_t len) {
+    sched_client_t *c = &g_clients[slot];
+    if (!c->in_use || c->client_id != client_id || c->fd < 0) return -1;
+    return send_msg(c->fd, type, payload, len);
+}
+
+/* Section 6.  Payload "<job_id> <mode>\n": 0 = print what exists, 1 = follow (-f),
+ * 2 = stop following (client pressed Ctrl+C). */
+static void handle_logs_request(int slot, int client_id, const char *username, const char *payload, uint32_t len) {
     char *buf = strndup(payload ? payload : "", len);
     if (!buf) return;
     unsigned long long jid = 0;
-    int follow = 0;
-    if (sscanf(buf, "%llu %d", &jid, &follow) < 1 || jid == 0) {
+    int mode = 0;
+    if (sscanf(buf, "%llu %d", &jid, &mode) < 1 || jid == 0) {
         free(buf);
         const char *err = "Invalid logs request.\n";
         send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
@@ -227,74 +273,159 @@ static void handle_logs_request(int slot, int client_id, const char *username,
     }
     free(buf);
 
-    if (follow == 2) {
+    if (mode == 2) {
         pthread_mutex_lock(&g_clients_mutex);
         if (g_clients[slot].in_use && g_clients[slot].client_id == client_id) {
             g_clients[slot].following_job_id = 0;
         }
         pthread_mutex_unlock(&g_clients_mutex);
+        log_line("SCHEDULER", "Client '%s' stopped following Job %llu logs", username, jid);
         return;
     }
+    int follow = (mode == 1);
 
-    log_line("SCHEDULER", "Client '%s' requesting job %llu logs%s",
-             username, jid, follow ? " (-f)" : "");
-
-    char *snap = NULL;
-    size_t snap_len = 0;
-    job_state_t jstate = JOB_QUEUED;
-    if (jq_get_logs_snapshot((uint64_t)jid, &snap, &snap_len, &jstate) != 0) {
+    pthread_mutex_lock(&g_state_mutex);
+    sched_job_t *job = jq_find_locked((uint64_t)jid);
+    if (!job) {
+        pthread_mutex_unlock(&g_state_mutex);
         char err[96];
         int en = snprintf(err, sizeof err, "Job %llu not found.\n", jid);
         send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)en);
         return;
     }
+    job_state_t jstate = job->state;
+    int terminal = jq_state_is_terminal(jstate);
 
-    if (snap_len > 0 && snap) {
-        char hdr[32];
-        int hlen = snprintf(hdr, sizeof hdr, "%llu\n", jid);
-        size_t off = 0;
-        size_t max_chunk = (size_t)MAX_MSG - (size_t)hlen - 16;
-        while (off < snap_len) {
-            size_t part = snap_len - off;
-            if (part > max_chunk) part = max_chunk;
-            char *chunk = malloc((size_t)hlen + part);
-            if (chunk) {
-                memcpy(chunk, hdr, (size_t)hlen);
-                memcpy(chunk + hlen, snap + off, part);
-                send_to_slot(slot, client_id, MSG_LOGS_CHUNK, chunk, (uint32_t)((size_t)hlen + part));
-                free(chunk);
-            }
-            off += part;
+    char hdr[32];
+    int hlen = snprintf(hdr, sizeof hdr, "%llu\n", jid);
+    char *chunk = NULL;
+    size_t chunk_len = 0;
+    if (job->log_len > 0 && job->log_buf) {
+        chunk_len = (size_t)hlen + job->log_len;     /* <= 64 KiB + hdr < MAX_MSG */
+        chunk = malloc(chunk_len);
+        if (chunk) {
+            memcpy(chunk, hdr, (size_t)hlen);
+            memcpy(chunk + hlen, job->log_buf, job->log_len);
         }
     }
-    free(snap);
 
-    int terminal = (jstate == JOB_COMPLETED || jstate == JOB_FAILED ||
-                    jstate == JOB_CANCELLED || jstate == JOB_FAILED_PERMANENT);
+    if (follow && !terminal) {
+        pthread_mutex_lock(&g_clients_mutex);
+        if (g_clients[slot].in_use && g_clients[slot].client_id == client_id) {
+            g_clients[slot].following_job_id = (uint64_t)jid;
+        }
+        pthread_mutex_unlock(&g_clients_mutex);
+    }
+
+    pthread_mutex_lock(&g_clients[slot].send_mutex);
+    pthread_mutex_unlock(&g_state_mutex);
+
+    if (follow) {
+        log_line("SCHEDULER", "Client '%s' following Job %llu logs", username, jid);
+    } else {
+        log_line("SCHEDULER", "Client '%s' requested Job %llu logs", username, jid);
+    }
+
+    if (chunk) {
+        send_to_slot_held(slot, client_id, MSG_LOGS_CHUNK, chunk, (uint32_t)chunk_len);
+        free(chunk);
+    }
     if (!follow || terminal) {
-        send_to_slot(slot, client_id, MSG_LOGS_END, NULL, 0);
+        char endmsg[64];
+        int elen = snprintf(endmsg, sizeof endmsg, "%llu %s\n",
+                            jid, osn_job_state_name(jstate));
+        send_to_slot_held(slot, client_id, MSG_LOGS_END, endmsg, (uint32_t)elen);
+    }
+    pthread_mutex_unlock(&g_clients[slot].send_mutex);
+}
+
+/* Section 5C.  Payload "<job_id>\n".
+ *   QUEUED / WAITING -> removed from the queue, CANCELLED.
+ *   RUNNING          -> CANCELLED now, MSG_KILL_JOB sent to the worker; the
+ *                       worker SIGKILLs + waitpid()s, then replies with
+ *                       MSG_JOB_RESULT and only then are cores/RAM freed.
+ *   final states     -> error, nothing to cancel. */
+static void handle_cancel_request(int slot, int client_id, const char *username, const char *payload, uint32_t len) {
+    char *buf = strndup(payload ? payload : "", len);
+    unsigned long long jid = buf ? strtoull(buf, NULL, 10) : 0;
+    free(buf);
+
+    char msg[192];
+    int mn;
+    if (jid == 0) {
+        mn = snprintf(msg, sizeof msg, "Usage: cancel <job_id>\n");
+        send_to_slot(slot, client_id, MSG_ERROR, msg, (uint32_t)mn);
         return;
     }
 
-    pthread_mutex_lock(&g_clients_mutex);
-    if (g_clients[slot].in_use && g_clients[slot].client_id == client_id) {
-        g_clients[slot].following_job_id = (uint64_t)jid;
-    }
-    pthread_mutex_unlock(&g_clients_mutex);
+    job_state_t prev = JOB_QUEUED;
+    int found = 0, cancelled = 0, need_kill = 0, worker_id = -1;
+    char owner[MAX_NAME] = "";
 
-    /* Re-check in case job finished while we were registering follower. */
-    if (jq_get_status((uint64_t)jid, &jstate, NULL, NULL, 0) == 0) {
-        if (jstate == JOB_COMPLETED || jstate == JOB_FAILED ||
-            jstate == JOB_CANCELLED || jstate == JOB_FAILED_PERMANENT) {
-            pthread_mutex_lock(&g_clients_mutex);
-            if (g_clients[slot].in_use && g_clients[slot].client_id == client_id &&
-                g_clients[slot].following_job_id == (uint64_t)jid) {
-                g_clients[slot].following_job_id = 0;
-            }
-            pthread_mutex_unlock(&g_clients_mutex);
-            send_to_slot(slot, client_id, MSG_LOGS_END, NULL, 0);
+    pthread_mutex_lock(&g_state_mutex);
+    sched_job_t *job = jq_find_locked((uint64_t)jid);
+    if (job) {
+        found = 1;
+        prev = job->state;
+        snprintf(owner, sizeof owner, "%s", job->username);
+        switch (job->state) {
+            case JOB_QUEUED:
+            case JOB_WAITING:
+            case JOB_LOST:
+                jq_remove_queued_id_locked(job->job_id);
+                job->state = JOB_CANCELLED;
+                job->worker_id = -1;
+                cancelled = 1;
+                break;
+            case JOB_RUNNING:
+                job->state = JOB_CANCELLED;
+                job->release_pending = 1;     /* freed when worker confirms */
+                worker_id = job->worker_id;   /* kept so the confirm matches */
+                need_kill = 1;
+                cancelled = 1;
+                break;
+            default:
+                break;                        /* already final */
+        }
+        if (cancelled) {
+            snprintf(job->diagnosis, sizeof job->diagnosis,
+                     "Cancelled by %.60s", username);
         }
     }
+    pthread_cond_signal(&g_sched_cond);
+    pthread_mutex_unlock(&g_state_mutex);
+
+    if (!found) {
+        mn = snprintf(msg, sizeof msg, "Job %llu not found.\n", jid);
+        send_to_slot(slot, client_id, MSG_ERROR, msg, (uint32_t)mn);
+        return;
+    }
+    if (!cancelled) {
+        mn = snprintf(msg, sizeof msg, "Job %llu is already %s; nothing to cancel.\n",
+                      jid, osn_job_state_name(prev));
+        send_to_slot(slot, client_id, MSG_ERROR, msg, (uint32_t)mn);
+        return;
+    }
+
+    const char *prev_name = (prev == JOB_RUNNING) ? "RUNNING" : osn_job_state_name(prev);
+    if (need_kill) {
+        int krc = wt_send_kill(worker_id, (uint64_t)jid);
+        log_line("SCHEDULER", "Job %llu RUNNING -> CANCELLED (kill %s Worker %d, requested by %s)",
+                 jid, krc == 0 ? "sent to" : "could not reach", worker_id, username);
+    } else {
+        log_line("SCHEDULER", "Job %llu %s -> CANCELLED (removed from queue, requested by %s)",
+                 jid, prev_name, username);
+    }
+
+    char ev[192];
+    snprintf(ev, sizeof ev, "[Event] Job %llu %s -> CANCELLED (requested by %s).\n",
+             jid, prev_name, username);
+    ct_send_event(owner, ev);                 /* events go to the job's owner */
+
+    mn = snprintf(msg, sizeof msg, "Job %llu cancelled.\n", jid);
+    send_to_slot(slot, client_id, MSG_OK, msg, (uint32_t)mn);
+
+    ct_finish_log_followers((uint64_t)jid);   /* ends any `logs -f` with the footer */
 }
 
 void handle_client_session(int fd, const char *username) {
@@ -387,54 +518,9 @@ void handle_client_session(int fd, const char *username) {
             case MSG_LOGS_REQ:
                 handle_logs_request(slot, client_id, username, (const char *)payload, len);
                 break;
-            case MSG_CANCEL: {
-                char *req = strndup(payload ? (const char *)payload : "", len);
-                char *end = NULL;
-                unsigned long long jid = req ? strtoull(req, &end, 10) : 0;
-                while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
-                if (!req || jid == 0 || !end || *end != '\0') {
-                    const char *err = "Invalid cancel request.\n";
-                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
-                    free(req);
-                    break;
-                }
-                free(req);
-                job_state_t previous = JOB_QUEUED;
-                int worker_id = -1, cancelled = 0, forbidden = 0;
-                char owner[MAX_NAME] = "";
-                pthread_mutex_lock(&g_state_mutex);
-                sched_job_t *job = jq_find_locked((uint64_t)jid);
-                if (job && strcmp(job->username, username) != 0) forbidden = 1;
-                else if (job && (worker_id = job->worker_id, jq_cancel_locked((uint64_t)jid, &previous) == 0)) {
-                    snprintf(owner, sizeof owner, "%s", job->username);
-                    cancelled = 1;
-                    pthread_cond_signal(&g_sched_cond);
-                }
-                pthread_mutex_unlock(&g_state_mutex);
-                if (!cancelled) {
-                    char err[128];
-                    int en = snprintf(err, sizeof err, forbidden ? "You may only cancel your own jobs.\n" : "Job %llu cannot be cancelled.\n", jid);
-                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)en);
-                    break;
-                }
-                if (previous == JOB_RUNNING && wt_kill_job(worker_id, (uint64_t)jid) != 0) {
-                    pthread_mutex_lock(&g_state_mutex);
-                    sched_job_t *job = jq_find_locked((uint64_t)jid);
-                    if (job && job->state == JOB_CANCELLED) job->state = JOB_RUNNING;
-                    pthread_mutex_unlock(&g_state_mutex);
-                    const char *err = "Could not send cancellation to the worker.\n";
-                    send_to_slot(slot, client_id, MSG_ERROR, err, (uint32_t)strlen(err));
-                    log_line("SCHEDULER", "Failed to send cancellation for job %llu to worker %d", jid, worker_id);
-                    break;
-                }
-                char ev[192];
-                snprintf(ev, sizeof ev, "[Event] Job %llu %s -> CANCELLED (requested by %s).\n",
-                         jid, osn_job_state_name(previous), username);
-                ct_send_event(owner, ev);
-                ct_finish_log_followers((uint64_t)jid);
-                sched_wakeup();
+            case MSG_CANCEL:
+                handle_cancel_request(slot, client_id, username, (const char *)payload, len);
                 break;
-            }
             default:
                 break;
         }

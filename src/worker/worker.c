@@ -6,6 +6,7 @@
 #include "jobrun.h"
 #include "wlink.h"
 #include "telemetry.h"
+#include "control.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -183,30 +184,47 @@ typedef struct {
 static void *job_thread(void *arg) {
     job_ctx_t *ctx = (job_ctx_t *)arg;
     jobrun_execute(&ctx->js, ctx->bin, ctx->binlen, ctx->is_root, ctx->worker_id);
+    wlink_job_accepted(-1);
     jobrun_free_argv(&ctx->js);
     free(ctx->bin);
     free(ctx);
     return NULL;
 }
 
-static void serve(int fd, int worker_id, int is_root) {
+enum { SERVE_LOST = 0, SERVE_DRAINED = 1 };
+
+static int serve(int fd, int worker_id, int is_root) {
+    char tag[32];
+    snprintf(tag, sizeof tag, "WORKER %d", worker_id);
+    ctl_set_connection(fd, worker_id);
+
     for (;;) {
+        ctl_service();
+        if (ctl_conn_lost()) {
+            log_line(tag, "Lost connection to scheduler.");
+            return SERVE_LOST;
+        }
+        if (!ctl_has_pending()) {
+            if (ctl_draining() && wlink_running_count() == 0 && ctl_wait(-1, OUTPUT_POLL_MS) == CTL_EV_NONE && !ctl_has_pending() && wlink_running_count() == 0) {
+                log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
+                return SERVE_DRAINED;
+            }
+            ctl_wait(-1, OUTPUT_POLL_MS);
+            continue;
+        }
+
         uint32_t type, len;
         void *payload = NULL;
-        int r = recv_msg(fd, &type, &payload, &len);
-        if (r != 0) {
-            char tag[32];
-            snprintf(tag, sizeof tag, "WORKER %d", worker_id);
-            log_line(tag, "Lost connection to scheduler.");
+        if (ctl_next_msg(&type, &payload, &len) != 0) {
             free(payload);
-            return;
+            continue;                       /* conn_lost is now set */
         }
 
         switch (type) {
             case MSG_ASSIGN_JOB: {
                 job_spec_t js;
                 if (parse_assign((char *)payload, len, &js) != 0) {
-                    log_line("WORKER", "Worker %d: malformed job assignment.", worker_id);
+                    log_line(tag, "Malformed job assignment.");
                     free(payload);
                     break;
                 }
@@ -217,12 +235,12 @@ static void serve(int fd, int worker_id, int is_root) {
                 if (js.transfer) {
                     uint32_t t2, l2;
                     void *p2 = NULL;
-                    if (recv_msg(fd, &t2, &p2, &l2) != 0 || t2 != MSG_BINARY_CHUNK) {
-                        log_line("WORKER", "Worker %d: expected binary for job %lld, connection error.", worker_id, (long long)js.job_id);
+                    if (ctl_next_msg(&t2, &p2, &l2) != 0 || t2 != MSG_BINARY_CHUNK) {
+                        log_line(tag, "Expected binary for job %lld, connection error.", (long long)js.job_id);
                         free(p2);
                         jobrun_free_argv(&js);
-                        free(bin);
-                        return;
+                        if (ctl_conn_lost()) return SERVE_LOST;
+                        break;
                     }
 
                     char *hdr_end = memchr(p2, '\n', l2);
@@ -230,7 +248,7 @@ static void serve(int fd, int worker_id, int is_root) {
                         size_t off = (size_t)(hdr_end - (char *)p2) + 1;
                         binlen = l2 - off;
                         bin = malloc(binlen ? binlen : 1);
-                        memcpy(bin, (char *)p2 + off, binlen);
+                        if (bin) memcpy(bin, (char *)p2 + off, binlen);
                     }
                     free(p2);
                 }
@@ -243,29 +261,16 @@ static void serve(int fd, int worker_id, int is_root) {
                 ctx->is_root = is_root;
                 ctx->worker_id = worker_id;
                 pthread_t jt;
+                wlink_job_accepted(+1);
                 if (pthread_create(&jt, NULL, job_thread, ctx) == 0) {
                     pthread_detach(jt);
                 } else {
-                    log_line("WORKER", "Worker %d: could not start job thread.", worker_id);
+                    wlink_job_accepted(-1);
+                    log_line(tag, "Could not start job thread.");
                     jobrun_free_argv(&js);
                     free(bin);
                     free(ctx);
                 }
-                break;
-            }
-            case MSG_KILL_JOB: {
-                int64_t kjid = 0;
-                if (payload && len > 0) {
-                    char tmp[32];
-                    size_t c = (len < sizeof tmp - 1) ? len : sizeof tmp - 1;
-                    memcpy(tmp, payload, c); tmp[c] = 0;
-                    kjid = strtoll(tmp, NULL, 10);
-                }
-                if (kjid > 0 && wlink_job_request_kill(kjid))
-                    log_line("WORKER", "Worker %d: KILL requested for job %lld.", worker_id, (long long)kjid);
-                else
-                    log_line("WORKER", "Worker %d: KILL for unknown/finished job %lld.", worker_id, (long long)kjid);
-                free(payload);
                 break;
             }
             default:
@@ -275,7 +280,7 @@ static void serve(int fd, int worker_id, int is_root) {
     }
 }
 
-static volatile sig_atomic_t g_hb_run = 0;
+static _Atomic int g_hb_run = 0;   // atomic: read by the heartbeat thread, written by main 
 
 static void *heartbeat_thread(void *arg) {
     (void)arg;
@@ -315,7 +320,15 @@ int main(int argc, char **argv) {
     clamp_resources(&cfg);
     log_line("WORKER", "Starting. cores:%d ram:%lluMB gpu:%d discovery UDP:%u", cfg.cores, (unsigned long long)cfg.ram_mb, cfg.gpu, (unsigned)cfg.discovery_port);
 
+    ctl_init();   
+
     for (;;) {
+        ctl_service();
+        if (ctl_draining()) {
+            log_line("WORKER", "Drain requested while not connected; nothing to finish. Exiting.");
+            return 0;
+        }
+
         int worker_id = 0;
         int fd = connect_and_register(&cfg, &worker_id);
         if (fd < 0) {
@@ -330,13 +343,20 @@ int main(int argc, char **argv) {
         pthread_t hb;
         int hb_ok = (pthread_create(&hb, NULL, heartbeat_thread, NULL) == 0);
 
-        serve(fd, worker_id, is_root);
-        
-        g_hb_run = 0;
+        int rc = serve(fd, worker_id, is_root);
+
+        g_hb_run = 0;                 // heartbeats kept going during the drain 
         if (hb_ok) pthread_join(hb, NULL);
         wlink_kill_all();
         wlink_set_fd(-1);
+        ctl_set_connection(-1, worker_id);
         close(fd);
+
+        if (rc == SERVE_DRAINED) return 0;
+        if (ctl_draining()) {
+            log_line("WORKER", "Connection lost while draining. Exiting.");
+            return 0;
+        }
 
         log_line("WORKER", "Disconnected. Killing running jobs and re-registering as a new worker...");
         sleep(1);  

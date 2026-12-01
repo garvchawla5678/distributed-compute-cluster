@@ -105,6 +105,7 @@ int wlink_job_request_kill(int64_t job_id) {
     if (slot >= 0) {
         g_jobs[slot].cancel_requested = 1;
         if (g_jobs[slot].pid > 0) {
+            kill(-g_jobs[slot].pid, SIGKILL);   /* whole process group (job did setpgid) */
             kill(g_jobs[slot].pid, SIGKILL);
             killed = 1;
         }
@@ -137,11 +138,17 @@ int wlink_jobs_snapshot(wjob_snap_t out[], int max) {
     return n;
 }
 
-int wlink_running_count(void) {
-    int n = 0;
+static int g_accepted = 0;
+
+void wlink_job_accepted(int delta) {
     pthread_mutex_lock(&g_jobs_lock);
-    for (int i = 0; i < MAX_WORKER_JOBS; i++)
-        if (g_jobs[i].active) n++;
+    g_accepted += delta;
+    pthread_mutex_unlock(&g_jobs_lock);
+}
+
+int wlink_running_count(void) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int n = g_accepted;
     pthread_mutex_unlock(&g_jobs_lock);
     return n;
 }
@@ -151,6 +158,7 @@ void wlink_kill_all(void) {
     for (int i = 0; i < MAX_WORKER_JOBS; i++) {
         if (g_jobs[i].active && g_jobs[i].pid > 0) {
             g_jobs[i].cancel_requested = 1;
+            kill(-g_jobs[i].pid, SIGKILL);
             kill(g_jobs[i].pid, SIGKILL);
         }
     }

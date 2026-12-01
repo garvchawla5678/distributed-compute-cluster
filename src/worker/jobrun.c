@@ -48,7 +48,9 @@ static void send_output(int64_t job_id, const char *data, size_t len) {
 // Sends the final MSG_JOB_RESULT line. 
 static void send_result(int64_t job_id, job_result_t outcome, int code_or_sig, const char *diagnosis) {
     char buf[512];
-    int n = snprintf(buf, sizeof buf, "%lld %s %d %s\n", (long long)job_id, outcome == RESULT_COMPLETED ? "COMPLETED" : "FAILED", code_or_sig, diagnosis ? diagnosis : "");
+    const char *word = outcome == RESULT_COMPLETED ? "COMPLETED"
+                     : outcome == RESULT_CANCELLED ? "CANCELLED" : "FAILED";
+    int n = snprintf(buf, sizeof buf, "%lld %s %d %s\n", (long long)job_id, word, code_or_sig, diagnosis ? diagnosis : "");
     if (n > 0) wlink_send(MSG_JOB_RESULT, buf, (uint32_t)n);
 }
 
@@ -146,6 +148,13 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
     }
 
     if (pid == 0) {
+        setpgid(0, 0);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);   // worker ignores these; don't leak that into the job s
+        signal(SIGTTIN, SIG_DFL);
+        int devnull = open("/dev/null", O_RDONLY);   // job must not read the worker's terminal 
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); if (devnull > STDIN_FILENO) close(devnull); }
+
         // Step 1: working directory (already created); chdir into it.
         if (chdir(jobdir) != 0) _exit(127);
 
@@ -192,35 +201,40 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         _exit(127);
     }
 
+    setpgid(pid, pid);              
     wlink_job_start(js->job_id, pid, js->ram_mb);
-    
+
     int logfd = open(logpath, O_RDONLY | O_CREAT, 0644);
     off_t pos = 0;
 
     time_t start = time(NULL);
     int killed_by_us = 0;
-    int cancelled = 0;
+    int cancelled = 0;              
     const char *kill_reason = NULL;
+    char timeout_reason[64];        /* per-thread: several jobs run at once */
 
     for (;;) {
         int status;
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
-            // Final flush of output. 
+            // Final flush of output.
             if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
 
             job_result_t outcome = RESULT_FAILED;
             int code = 1;
             char diag[256];
 
-            if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
-                killed_by_us = 1;
+            // control.c may have SIGKILLed it between two of our polls. 
+            if (!cancelled && wlink_job_cancel_requested(js->job_id)) {
                 cancelled = 1;
-                kill_reason = "Cancelled by user";
-                log_line(tag, "Cancelled by user");
+                kill_reason = "Cancelled by user (killed by worker)";
             }
 
-            if (killed_by_us) {
+            if (cancelled) {
+                outcome = RESULT_CANCELLED;
+                snprintf(diag, sizeof diag, "%s", kill_reason);
+                code = -1;
+            } else if (killed_by_us) {
                 snprintf(diag, sizeof diag, "%s", kill_reason);
                 code = -1;
             } else if (WIFEXITED(status)) {
@@ -247,10 +261,12 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
             if (outcome == RESULT_COMPLETED)
                 log_line(tag, "Job %lld COMPLETED. %s", (long long)js->job_id, diag);
+            else if (outcome == RESULT_CANCELLED)
+                log_line(tag, "Job %lld CANCELLED (killed and reaped; resources freed).", (long long)js->job_id);
             else
                 log_line(tag, "Job %lld FAILED. Diagnosis: %s", (long long)js->job_id, diag);
 
-            send_result(js->job_id, outcome, code, diag);
+            send_result(js->job_id, outcome, code, diag);   /* no-op if the scheduler link is gone */
             {
                 uint64_t peak_kb = wlink_job_peak(js->job_id);
                 log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
@@ -265,30 +281,22 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         if (telem_sample(pid, &rss_kb, &cpu_sec, &faults) == 0)
             wlink_job_update(js->job_id, rss_kb, cpu_sec, faults);
 
-        // Cancellation (Section 5C): the scheduler asked us to kill this job. 
         if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+            kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
             killed_by_us = 1;
             cancelled = 1;
-            kill_reason = "Cancelled by user";
-            log_line(tag, "Cancelled by user");
+            kill_reason = "Cancelled by user (killed by worker)";
         }
 
         /* Wall-clock deadline (RLIMIT_CPU won't catch a sleeping job). */
         if (!killed_by_us && (time(NULL) - start) >= js->time_sec) {
+            kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
             killed_by_us = 1;
-            kill_reason = "Wall-clock timeout exceeded";
-            static char tr[64];
-            snprintf(tr, sizeof tr, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
-            kill_reason = tr;
-            log_line(tag, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
-        }
-
-        if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
-            kill(pid, SIGKILL);
-            killed_by_us = 1;
-            kill_reason = "Cancelled by scheduler";
+            snprintf(timeout_reason, sizeof timeout_reason, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
+            kill_reason = timeout_reason;
+            log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, timeout_reason);
         }
 
 #if defined(__APPLE__)
@@ -296,15 +304,16 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         if (!killed_by_us && js->ram_mb > 0) {
             uint64_t rss = rss_bytes(pid);
             if (rss > js->ram_mb * 1024ULL * 1024ULL) {
+                kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 kill_reason = "Memory limit exceeded";
-                log_line(tag, kill_reason);
+                log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, kill_reason);
             }
         }
 #endif
 
-        usleep(OUTPUT_POLL_MS * 1000);  
+        usleep(OUTPUT_POLL_MS * 1000);
     }
 
     if (logfd >= 0) close(logfd);

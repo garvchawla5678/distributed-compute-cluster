@@ -47,7 +47,10 @@ sched_worker_t *wt_get_slot_locked(int slot_idx);
 int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
                 size_t assign_len, uint64_t job_id,
                 const unsigned char *bin, size_t bin_len);
-int wt_kill_job(int worker_id, uint64_t job_id);
+
+/* 5C: send MSG_KILL_JOB "<job_id>\n" to worker `worker_id`.
+ * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 if the worker is gone. */
+int wt_send_kill(int worker_id, uint64_t job_id);
 
 /* Format MSG_NODES_RESP payload. Caller must NOT hold g_state_mutex.
  * Caller must free(*out_buf). */

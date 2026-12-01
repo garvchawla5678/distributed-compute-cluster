@@ -31,6 +31,11 @@ typedef struct {
     int max_attempts;
     char diagnosis[256];
 
+    /* 5C: set when a RUNNING job was cancelled and MSG_KILL_JOB was sent.
+     * Its cores/RAM/GPU stay reserved on worker_id until the worker confirms
+     * the SIGKILL+waitpid with a MSG_JOB_RESULT, then they are released. */
+    int release_pending;
+
     char *log_buf;
     size_t log_len;
     size_t log_cap;
@@ -65,8 +70,17 @@ size_t jq_queued_count_locked(void);
 uint64_t jq_queued_id_at_locked(size_t idx);
 void jq_remove_queued_at_locked(size_t idx);
 
+/* Remove job_id from the QUEUED list if present (5C cancel). Caller MUST hold g_state_mutex. */
+void jq_remove_queued_id_locked(uint64_t job_id);
+
 /* Append output bytes to a job's rolling 64 KiB log buffer (locks g_state_mutex). */
 void jq_append_log(uint64_t job_id, const char *data, size_t len);
+
+/* Same as jq_append_log but caller MUST already hold g_state_mutex. */
+void jq_append_log_locked(uint64_t job_id, const char *data, size_t len);
+
+/* 1 if the state is final (no more output / no follow). */
+int jq_state_is_terminal(job_state_t s);
 
 /* Snapshot job status fields for MSG_STATUS_RESP. Returns 0 if found, -1 if not. */
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
@@ -76,8 +90,5 @@ int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
  * Caller must free(*out_buf). */
 int jq_get_logs_snapshot(uint64_t job_id, char **out_buf, size_t *out_len,
                          job_state_t *out_state);
-
-/* Cancel a job and remove it from the queue when applicable. Caller holds g_state_mutex. */
-int jq_cancel_locked(uint64_t job_id, job_state_t *old_state);
 
 #endif

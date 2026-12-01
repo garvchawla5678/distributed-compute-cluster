@@ -166,21 +166,37 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
     return rc;
 }
 
-int wt_kill_job(int worker_id, uint64_t job_id) {
+int wt_send_kill(int worker_id, uint64_t job_id) {
     int slot = -1;
     pthread_mutex_lock(&g_state_mutex);
     for (int i = 0; i < MAX_WORKERS; i++)
         if (g_workers[i].in_use && g_workers[i].worker_id == worker_id) { slot = i; break; }
     pthread_mutex_unlock(&g_state_mutex);
     if (slot < 0) return -1;
-    char payload[32];
-    int n = snprintf(payload, sizeof payload, "%llu\n", (unsigned long long)job_id);
+
+    char msg[32];
+    int n = snprintf(msg, sizeof msg, "%llu\n", (unsigned long long)job_id);
+
     sched_worker_t *w = &g_workers[slot];
+    int rc = -1;
     pthread_mutex_lock(&w->send_mutex);
-    int rc = (w->in_use && w->worker_id == worker_id && w->fd >= 0)
-           ? send_msg(w->fd, MSG_KILL_JOB, payload, (uint32_t)n) : -1;
+    if (w->in_use && w->worker_id == worker_id && w->fd >= 0) {
+        rc = send_msg(w->fd, MSG_KILL_JOB, msg, (uint32_t)n);
+    }
     pthread_mutex_unlock(&w->send_mutex);
     return rc;
+}
+
+/* Give a job's cores/RAM/GPU back to its worker. Caller MUST hold g_state_mutex. */
+static void release_job_resources_locked(sched_worker_t *w, const sched_job_t *job) {
+    if (!w) return;
+    w->free_cores += job->cores;
+    if (w->free_cores > w->total_cores) w->free_cores = w->total_cores;
+    w->free_ram_mb += job->ram_mb;
+    if (w->free_ram_mb > w->total_ram_mb) w->free_ram_mb = w->total_ram_mb;
+    w->free_gpu += job->gpu;
+    if (w->free_gpu > w->total_gpu) w->free_gpu = w->total_gpu;
+    if (w->running_jobs > 0) w->running_jobs--;
 }
 
 int wt_format_nodes(char **out_buf, uint32_t *out_len) {
@@ -251,10 +267,10 @@ static void handle_job_output_msg(const char *payload, uint32_t len) {
     if (job_id == 0) return;
 
     size_t dlen = len - (hlen + 1);
-    const char *data = nl + 1;
     if (dlen > 0) {
-        jq_append_log(job_id, data, dlen);
-        ct_forward_log_chunk(job_id, payload, len);
+        /* Section 6: store in the 64 KiB ring buffer AND push to live followers
+         * atomically, so a client starting `logs -f` never misses/duplicates bytes. */
+        ct_append_and_forward(job_id, payload, len);
     }
 }
 
@@ -279,41 +295,55 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
     int completed = (strcmp(outcome_str, "COMPLETED") == 0);
     job_state_t new_state = completed ? JOB_COMPLETED : JOB_FAILED;
 
+    int cancelled_by_worker = (strcmp(outcome_str, "CANCELLED") == 0);
+
     char owner[MAX_NAME] = "";
     int valid_transition = 0;
-    int was_cancelled = 0;
+    int cancel_confirmed = 0;
+    int freed_cores = 0;
+    unsigned long long freed_ram = 0;
 
     pthread_mutex_lock(&g_state_mutex);
     sched_job_t *job = jq_find_locked((uint64_t)jid);
     sched_worker_t *w = wt_get_slot_locked(slot_idx);
+    if (w && w->worker_id != worker_id) w = NULL;
 
     if (job) {
         snprintf(owner, sizeof owner, "%s", job->username);
-        if ((job->state == JOB_RUNNING || job->state == JOB_CANCELLED) && job->worker_id == worker_id) {
-            was_cancelled = (job->state == JOB_CANCELLED);
-            if (w && w->worker_id == worker_id) {
-                w->free_cores += job->cores;
-                if (w->free_cores > w->total_cores) w->free_cores = w->total_cores;
-                w->free_ram_mb += job->ram_mb;
-                if (w->free_ram_mb > w->total_ram_mb) w->free_ram_mb = w->total_ram_mb;
-                w->free_gpu += job->gpu;
-                if (w->free_gpu > w->total_gpu) w->free_gpu = w->total_gpu;
-                if (w->running_jobs > 0) w->running_jobs--;
-            }
-            if (job->state != JOB_CANCELLED) {
-                job->state = new_state;
-                snprintf(job->diagnosis, sizeof job->diagnosis, "%s", diag);
-            }
+        if (job->state == JOB_CANCELLED && job->release_pending &&
+            job->worker_id == worker_id) {
+            /* 5C: worker has SIGKILLed + reaped the cancelled job (or it
+             * finished on its own just before the kill arrived). Either way
+             * the job stays CANCELLED; now its resources go back to the pool. */
+            release_job_resources_locked(w, job);
+            job->release_pending = 0;
+            freed_cores = job->cores;
+            freed_ram = (unsigned long long)job->ram_mb;
+            cancel_confirmed = 1;
+        } else if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
+            release_job_resources_locked(w, job);
+            if (cancelled_by_worker) new_state = JOB_CANCELLED;
+            job->state = new_state;
+            snprintf(job->diagnosis, sizeof job->diagnosis, "%s", diag);
             valid_transition = 1;
         }
     }
     pthread_cond_signal(&g_sched_cond);
     pthread_mutex_unlock(&g_state_mutex);
 
-    if (valid_transition) {
-        if (was_cancelled) {
-            log_line("SCHEDULER", "Job %llu cancellation reaped on Worker %d", jid, worker_id);
-        } else if (completed) {
+    if (cancel_confirmed) {
+        log_line("SCHEDULER", "Job %llu kill confirmed by Worker %d (%s); freed %d cores, %lluMB",
+                 jid, worker_id, *diag ? diag : outcome_str, freed_cores, freed_ram);
+    } else if (valid_transition && new_state == JOB_CANCELLED) {
+        /* Worker reported a cancel we didn't initiate (shouldn't normally happen). */
+        log_line("SCHEDULER", "Job %llu RUNNING -> CANCELLED on Worker %d (%s)",
+                 jid, worker_id, *diag ? diag : "cancelled");
+        char ev[256];
+        snprintf(ev, sizeof ev, "[Event] Job %llu RUNNING -> CANCELLED.\n", jid);
+        ct_send_event(owner, ev);
+        ct_finish_log_followers((uint64_t)jid);
+    } else if (valid_transition) {
+        if (completed) {
             log_line("SCHEDULER", "Job %llu RUNNING -> COMPLETED on Worker %d (%s)",
                      jid, worker_id, *diag ? diag : "exit 0");
             char ev[256];
@@ -380,6 +410,12 @@ static void mark_worker_dead_locked(sched_worker_t *w, const char *reason,
     for (uint64_t jid = 1; ; jid++) {
         sched_job_t *job = jq_find_locked(jid);
         if (!job) break;
+        /* 5C: a cancelled job whose kill was never confirmed -- the worker is
+         * gone, so there is nothing left to release. */
+        if (job->state == JOB_CANCELLED && job->release_pending &&
+            job->worker_id == w->worker_id) {
+            job->release_pending = 0;
+        }
         if (job->state != JOB_RUNNING || job->worker_id != w->worker_id) continue;
 
         add_unique_owner(owners, out_nowners, owner_cap, job->username);
@@ -542,6 +578,25 @@ static void handle_worker_disconnect(int slot_idx, int worker_id) {
 
     pthread_mutex_lock(&g_state_mutex);
     sched_worker_t *w = wt_get_slot_locked(slot_idx);
+    if (w && w->worker_id == worker_id && w->state == WORKER_DRAINING) {
+        /* Section 9: a DRAINING worker that leaves with nothing running is a
+         * graceful exit, not a failure -> remove it, rescue nothing. */
+        int running_here = 0;
+        for (uint64_t jid = 1; ; jid++) {
+            sched_job_t *job = jq_find_locked(jid);
+            if (!job) break;
+            if (job->state == JOB_RUNNING && job->worker_id == worker_id) running_here++;
+        }
+        if (running_here == 0) {
+            w->in_use = 0;
+            w->ready = 0;
+            pthread_cond_signal(&g_sched_cond);
+            pthread_mutex_unlock(&g_state_mutex);
+            log_line("SCHEDULER", "Worker %d drained and disconnected gracefully (DRAINING -> removed, nothing to rescue)",
+                     worker_id);
+            return;
+        }
+    }
     if (w && w->worker_id == worker_id && w->state != WORKER_DEAD) {
         mark_worker_dead_locked(w, "disconnected",
                                 &rescued, &nrescued,
@@ -625,6 +680,25 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
             case MSG_JOB_RESULT:
                 handle_job_result_msg(slot_idx, worker_id, (const char *)payload, len);
                 break;
+            case MSG_WORKER_DRAIN: {
+                /* Section 9: stop matching this worker; it finishes what it has. */
+                worker_state_t prev = WORKER_DEAD;
+                int active = 0;
+                pthread_mutex_lock(&g_state_mutex);
+                sched_worker_t *dw = wt_get_slot_locked(slot_idx);
+                if (dw && dw->worker_id == worker_id && dw->state != WORKER_DEAD) {
+                    prev = dw->state;
+                    dw->state = WORKER_DRAINING;
+                    active = dw->running_jobs;
+                }
+                pthread_mutex_unlock(&g_state_mutex);
+                if (prev != WORKER_DEAD && prev != WORKER_DRAINING) {
+                    log_line("SCHEDULER", "Worker %d %s -> DRAINING (%d active job%s, no new jobs will be assigned)",
+                             worker_id, osn_worker_state_name(prev), active,
+                             active == 1 ? "" : "s");
+                }
+                break;
+            }
             case MSG_HEARTBEAT: {
                 double parsed_load = -1.0;
                 if (payload && len > 0) {

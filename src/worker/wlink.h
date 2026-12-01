@@ -43,6 +43,9 @@ int wlink_job_cancel_requested(int64_t job_id);
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max);
 
+/* Jobs accepted and not yet finished (wlink_job_accepted(+1) before the job
+ thread starts, (-1) when it ends). Drain waits for this to reach 0. */
+void wlink_job_accepted(int delta);
 int wlink_running_count(void);
 void wlink_kill_all(void);  // SIGKILL every running job (used when the scheduler connection drops).
 

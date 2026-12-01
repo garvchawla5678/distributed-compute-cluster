@@ -312,6 +312,7 @@ static void *scheduler_loop_thread(void *arg) {
                              "[Event] Job %llu FAILED. Reason: Could not read binary.\n",
                              (unsigned long long)plan.job_id);
                     ct_send_event(plan.username, ev);
+                    ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
 
                     pthread_mutex_lock(&g_state_mutex);
                     idx = 0;
@@ -363,6 +364,22 @@ static void *scheduler_loop_thread(void *arg) {
             }
             free(bin);
 
+            if (send_rc == 0) {
+                /* 5C race: a `cancel` that ran while we were unlocked may have sent
+                 * MSG_KILL_JOB *before* this ASSIGN reached the worker (the worker
+                 * ignores a kill for a job it doesn't have yet). Re-send it now
+                 * that the ASSIGN is definitely ahead of it on the socket. */
+                int rekill = 0;
+                pthread_mutex_lock(&g_state_mutex);
+                sched_job_t *jc = jq_find_locked(plan.job_id);
+                if (jc && jc->state == JOB_CANCELLED && jc->release_pending &&
+                    jc->worker_id == plan.worker_id) {
+                    rekill = 1;
+                }
+                pthread_mutex_unlock(&g_state_mutex);
+                if (rekill) wt_send_kill(plan.worker_id, plan.job_id);
+            }
+
             if (send_rc != 0) {
                 pthread_mutex_lock(&g_state_mutex);
                 sched_job_t *j2 = jq_find_locked(plan.job_id);
@@ -375,6 +392,12 @@ static void *scheduler_loop_thread(void *arg) {
                 }
                 if (j2 && j2->state == JOB_RUNNING && j2->worker_id == plan.worker_id) {
                     jq_requeue_locked(plan.job_id);
+                }
+                /* Cancelled meanwhile: resources were just returned above and the
+                 * worker never got the job, so no confirmation will come. */
+                if (j2 && j2->state == JOB_CANCELLED && j2->release_pending &&
+                    j2->worker_id == plan.worker_id) {
+                    j2->release_pending = 0;
                 }
                 pthread_mutex_unlock(&g_state_mutex);
 
@@ -394,7 +417,11 @@ static void *scheduler_loop_thread(void *arg) {
         if (!g_running) break;
 
         struct timespec wake;
+#ifdef __APPLE__
+        clock_gettime(CLOCK_REALTIME, &wake);    /* macOS condvars always use the real-time clock */
+#else
         clock_gettime(CLOCK_MONOTONIC, &wake);
+#endif
         wake.tv_sec += 1;
         pthread_cond_timedwait(&g_sched_cond, &g_state_mutex, &wake);
     }
@@ -493,7 +520,9 @@ int main(int argc, char **argv) {
 
     pthread_condattr_t cattr;
     pthread_condattr_init(&cattr);
-    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+#ifndef __APPLE__
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);   /* not available on macOS */
+#endif
     pthread_cond_init(&g_sched_cond, &cattr);
     pthread_condattr_destroy(&cattr);
 

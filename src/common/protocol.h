@@ -70,8 +70,9 @@ typedef enum {
     MSG_BINARY_CHUNK      = 51,  // scheduler -> worker: file bytes
     MSG_JOB_OUTPUT        = 52,  // worker -> scheduler: output.log bytes    
     MSG_JOB_RESULT        = 53,  // worker -> scheduler: completed/failed    
-    MSG_HEARTBEAT         = 54,  // worker -> scheduler                
-    MSG_KILL_JOB          = 55,  // scheduler -> worker: SIGKILL a job
+    MSG_HEARTBEAT         = 54,  // worker -> scheduler
+    MSG_KILL_JOB          = 55,  // scheduler -> worker: "<job_id>\n" -> SIGKILL + reap that job
+    MSG_WORKER_DRAIN      = 56,  // worker -> scheduler: (empty) "I am DRAINING" (Section 9)
 
     MSG_ERROR             = 90, 
     MSG_OK                = 91   
@@ -86,8 +87,8 @@ typedef enum {
 
 typedef enum {
     RESULT_COMPLETED = 0,
-    RESULT_FAILED,      
-    RESULT_CANCELLED       
+    RESULT_FAILED,
+    RESULT_CANCELLED      // worker killed it because the scheduler sent MSG_KILL_JOB (5C)
 } job_result_t;
 
 static inline const char *osn_job_state_name(job_state_t s) {
