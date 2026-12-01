@@ -96,7 +96,9 @@ check "queued job cancelled (event)"          "$T/a.out"   "Job 2 QUEUED -> CANC
 check "scheduler log: removed from queue"     "$T/sched.log" "Job 2 QUEUED -> CANCELLED"
 
 echo "logs 1 -f" >&3
-sleep 2
+# Wait for output instead of a fixed sleep: macOS security-scans a freshly
+# built binary on its FIRST launch, which can delay job 1 by a second or more.
+wait_for "$T/a.out" "tick 3" 10
 check "logs -f streams live output"           "$T/a.out"   "tick 3"
 echo "cancel 1" >&4                              # another user cancels it
 wait_for "$T/a.out" "Job 1 finished" 8

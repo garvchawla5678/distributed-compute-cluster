@@ -503,7 +503,7 @@ void wt_check_heartbeats(void) {
         int nrescued;
     } hb_event_t;
 
-    hb_event_t events[MAX_WORKERS];
+    static hb_event_t events[MAX_WORKERS];  /* ~1 MB: too big for a macOS thread stack */
     int nev = 0;
     int any_state_change = 0;
 

@@ -4,7 +4,6 @@
 #include "../common/protocol.h"
 #include "wlink.h"
 #include "telemetry.h"
-#include "control.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pwd.h>
@@ -149,14 +148,11 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
     }
 
     if (pid == 0) {
-        /* Part C (5C/9): own process group, so Ctrl+C on the worker's terminal
-         * (which now means "drain") is NOT delivered to the job, and a cancel
-         * can kill the job's whole process tree with kill(-pid, ...). */
         setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
-        signal(SIGPIPE, SIG_DFL);   /* worker ignores these; don't leak that into the job */
+        signal(SIGPIPE, SIG_DFL);   // worker ignores these; don't leak that into the job s
         signal(SIGTTIN, SIG_DFL);
-        int devnull = open("/dev/null", O_RDONLY);   /* job must not read the worker's terminal */
+        int devnull = open("/dev/null", O_RDONLY);   // job must not read the worker's terminal 
         if (devnull >= 0) { dup2(devnull, STDIN_FILENO); if (devnull > STDIN_FILENO) close(devnull); }
 
         // Step 1: working directory (already created); chdir into it.
@@ -205,29 +201,34 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         _exit(127);
     }
 
-    setpgid(pid, pid);              /* same as the child does; avoids a race */
+    setpgid(pid, pid);              
     wlink_job_start(js->job_id, pid, js->ram_mb);
-    ctl_set_running(js->job_id);
 
     int logfd = open(logpath, O_RDONLY | O_CREAT, 0644);
     off_t pos = 0;
 
     time_t start = time(NULL);
     int killed_by_us = 0;
+    int cancelled = 0;              
     const char *kill_reason = NULL;
-    int cancelled = 0;              /* 5C: killed because the scheduler sent MSG_KILL_JOB */
-    int conn_lost = 0;              /* scheduler went away: kill the job, report nothing */
+    char timeout_reason[64];        /* per-thread: several jobs run at once */
 
     for (;;) {
         int status;
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
-            // Final flush of output. 
+            // Final flush of output.
             if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
 
             job_result_t outcome = RESULT_FAILED;
             int code = 1;
             char diag[256];
+
+            // control.c may have SIGKILLed it between two of our polls. 
+            if (!cancelled && wlink_job_cancel_requested(js->job_id)) {
+                cancelled = 1;
+                kill_reason = "Cancelled by user (killed by worker)";
+            }
 
             if (cancelled) {
                 outcome = RESULT_CANCELLED;
@@ -265,13 +266,12 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             else
                 log_line(tag, "Job %lld FAILED. Diagnosis: %s", (long long)js->job_id, diag);
 
-            if (!conn_lost) send_result(js->job_id, outcome, code, diag);
+            send_result(js->job_id, outcome, code, diag);   /* no-op if the scheduler link is gone */
             {
-                uint64_t peak_kb = 0;
-                if (wlink_job_snapshot(NULL, NULL, NULL, NULL, &peak_kb, NULL, NULL))
-                    log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
+                uint64_t peak_kb = wlink_job_peak(js->job_id);
+                log_line(tag, "Job %lld peak RAM %lluKB.", (long long)js->job_id, (unsigned long long)peak_kb);
             }
-            wlink_job_end();
+            wlink_job_end(js->job_id);
             break;
         }
 
@@ -279,16 +279,24 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         uint64_t rss_kb = 0; double cpu_sec = 0.0; unsigned long faults = 0;
         if (telem_sample(pid, &rss_kb, &cpu_sec, &faults) == 0)
-            wlink_job_update(rss_kb, cpu_sec, faults);
+            wlink_job_update(js->job_id, rss_kb, cpu_sec, faults);
+
+        if (!killed_by_us && wlink_job_cancel_requested(js->job_id)) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            killed_by_us = 1;
+            cancelled = 1;
+            kill_reason = "Cancelled by user (killed by worker)";
+        }
 
         /* Wall-clock deadline (RLIMIT_CPU won't catch a sleeping job). */
         if (!killed_by_us && (time(NULL) - start) >= js->time_sec) {
+            kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
             killed_by_us = 1;
-            kill_reason = "Wall-clock timeout exceeded";
-            static char tr[64];
-            snprintf(tr, sizeof tr, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
-            kill_reason = tr;
+            snprintf(timeout_reason, sizeof timeout_reason, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
+            kill_reason = timeout_reason;
+            log_line(tag, "Killed Job %lld: %s", (long long)js->job_id, timeout_reason);
         }
 
 #if defined(__APPLE__)
@@ -296,38 +304,18 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         if (!killed_by_us && js->ram_mb > 0) {
             uint64_t rss = rss_bytes(pid);
             if (rss > js->ram_mb * 1024ULL * 1024ULL) {
+                kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 kill_reason = "Memory limit exceeded";
+                log_line(tag, "Killed Job %lld: %s", (long long)js->job_id, kill_reason);
             }
         }
 #endif
 
-        /* Was: usleep(OUTPUT_POLL_MS * 1000).  Same ~500 ms cadence, but we
-         * also watch the scheduler socket (MSG_KILL_JOB) and stdin (drain). */
-        int ev = ctl_wait(js->job_id, OUTPUT_POLL_MS);
-        if (ev == CTL_EV_KILL_RUNNING && !cancelled) {
-            kill(-pid, SIGKILL);      /* whole process group ... */
-            kill(pid, SIGKILL);       /* ... and the child itself, in case setpgid lost a race */
-            cancelled = 1;
-            killed_by_us = 1;
-            kill_reason = "Cancelled by user (killed by worker)";
-            log_line(tag, "Job %lld killed with SIGKILL (cancel requested by scheduler).",
-                     (long long)js->job_id);
-        } else if (ev == CTL_EV_CONN_LOST && !conn_lost) {
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            conn_lost = 1;
-            killed_by_us = 1;
-            kill_reason = "Worker lost connection to scheduler";
-            log_line(tag, "Job %lld killed with SIGKILL (lost connection to scheduler).",
-                     (long long)js->job_id);
-        } else if (ev == CTL_EV_CONN_LOST) {
-            usleep(50 * 1000);        /* socket is dead; just wait for the reap */
-        }
+        usleep(OUTPUT_POLL_MS * 1000);
     }
 
-    ctl_set_running(-1);
     if (logfd >= 0) close(logfd);
 
     unlink(logpath);

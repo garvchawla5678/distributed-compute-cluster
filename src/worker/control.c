@@ -13,22 +13,21 @@
 #include <string.h>
 #include <unistd.h>
 
-/* ---------------- state ---------------- */
-
+// State 
 static volatile sig_atomic_t g_sigint = 0;
 
-static int     g_fd = -1;
-static int     g_worker_id = 0;
-static int     g_draining = 0;
-static int     g_conn_lost = 0;
+static int g_fd = -1;
+static int g_worker_id = 0;
+static int g_draining = 0;
+static int g_conn_lost = 0;
 static int64_t g_running_job = -1;
-static int     g_stdin_open = 1;
+static int g_stdin_open = 1;
 
 
-static char   g_line[512];
+static char g_line[512];
 static size_t g_line_len = 0;
 
-/* Deferred scheduler messages (FIFO). */
+// Deferred scheduler messages.
 typedef struct pend {
     uint32_t type;
     uint32_t len;
@@ -52,11 +51,11 @@ void ctl_init(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sigint;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;               /* no SA_RESTART: poll() wakes up with EINTR */
+    sa.sa_flags = 0;               // no SA_RESTART: poll() wakes up with EINTR
     sigaction(SIGINT, &sa, NULL);
 
     /* A backgrounded worker (./worker ... &) reading the terminal would get
-     * stopped by SIGTTIN; ignoring it makes read() fail with EIO instead. */
+     stopped by SIGTTIN; ignoring it makes read() fail with EIO instead. */
     signal(SIGTTIN, SIG_IGN);
 }
 
@@ -86,16 +85,14 @@ void ctl_set_connection(int sched_fd, int worker_id) {
     g_running_job = -1;
 }
 
-/* All writes go through MDot's wlink so they never interleave with the
- * heartbeat thread's MSG_HEARTBEAT frames on the same socket. */
 int ctl_send(uint32_t type, const void *payload, uint32_t len) {
     return wlink_send(type, payload, len);
 }
 
 void ctl_set_running(int64_t job_id) { g_running_job = job_id; }
-int  ctl_draining(void)    { return g_draining; }
-int  ctl_conn_lost(void)   { return g_conn_lost; }
-int  ctl_has_pending(void) { return g_head != NULL; }
+int ctl_draining(void) { return g_draining; }
+int ctl_conn_lost(void) { return g_conn_lost; }
+int ctl_has_pending(void) { return g_head != NULL; }
 
 static int pending_assigns(void) {
     int n = 0;
@@ -104,7 +101,7 @@ static int pending_assigns(void) {
     return n;
 }
 
-/* ---------------- Section 9: draining ---------------- */
+// Draining
 
 static void begin_drain(const char *how) {
     char t[32];
@@ -112,8 +109,7 @@ static void begin_drain(const char *how) {
     int active = (g_running_job >= 0 ? 1 : 0) + pending_assigns();
 
     if (g_draining) {
-        log_line(t, "Already draining (%d active job%s). Waiting for %s to finish.",
-                 active, active == 1 ? "" : "s", active == 1 ? "it" : "them");
+        log_line(t, "Already draining (%d active job%s). Waiting for %s to finish.", active, active == 1 ? "" : "s", active == 1 ? "it" : "them");
         return;
     }
     g_draining = 1;
@@ -122,8 +118,7 @@ static void begin_drain(const char *how) {
         log_line(t, "Could not notify scheduler of drain (not connected).");
     }
     if (active > 0) {
-        log_line(t, "Finishing %d active job%s; no new jobs will be accepted.",
-                 active, active == 1 ? "" : "s");
+        log_line(t, "Finishing %d active job%s; no new jobs will be accepted.", active, active == 1 ? "" : "s");
     }
 }
 
@@ -135,7 +130,7 @@ static void handle_stdin_line(char *line) {
     while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
     if (*s == '\0') return;
 
-    if (strcmp(s, "drain") == 0) {
+    if (strcmp(s, "drain") == 0) { 
         begin_drain("locally");
     } else {
         char t[32];
@@ -175,7 +170,7 @@ void ctl_service(void) {
     }
 }
 
-/* ---------------- Section 5C: kill while busy ---------------- */
+// Section 5C: kill while busy 
 
 static int64_t assign_job_id(const pend_t *p, int *transfer) {
     long long jid = -1;
@@ -211,17 +206,16 @@ static int cancel_pending_job(int64_t job_id) {
         if (prev) prev->next = after; else g_head = after;
         free(p->payload);
         free(p);
-        g_tail = NULL;                         /* recompute tail */
+        g_tail = NULL;                        
         for (pend_t *q = g_head; q; q = q->next) g_tail = q;
         return 1;
     }
     return 0;
 }
 
-static int handle_incoming(uint32_t type, void *payload, uint32_t len,
-                           int64_t running_job_id) {
+static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t running_job_id) {
     if (type != MSG_KILL_JOB) {
-        pend_push(type, payload, len);     /* handle later, in order */
+        pend_push(type, payload, len);    
         return CTL_EV_NONE;
     }
 
@@ -234,20 +228,19 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len,
     free(payload);
     int64_t jid = strtoll(idbuf, NULL, 10);
 
-    if (jid > 0 && jid == running_job_id) {
-        return CTL_EV_KILL_RUNNING;
+    (void)running_job_id;
+    if (jid > 0 && wlink_job_request_kill(jid)) {
+        log_line(t, "Job %lld killed with SIGKILL (cancel requested by scheduler).", (long long)jid);
+        return CTL_EV_NONE;
     }
     if (jid > 0 && cancel_pending_job(jid)) {
-        log_line(t, "Job %lld cancelled before it started (removed from local queue).",
-                 (long long)jid);
+        log_line(t, "Job %lld cancelled before it started (removed from local queue).", (long long)jid);
         char res[128];
-        int rn = snprintf(res, sizeof res, "%lld CANCELLED -1 Cancelled before start\n",
-                          (long long)jid);
+        int rn = snprintf(res, sizeof res, "%lld CANCELLED -1 Cancelled before start\n", (long long)jid);
         ctl_send(MSG_JOB_RESULT, res, (uint32_t)rn);
         return CTL_EV_NONE;
     }
-    log_line(t, "KILL_JOB for job %lld ignored (not running here; already finished?).",
-             (long long)jid);
+    log_line(t, "KILL_JOB for job %lld ignored (not running here; already finished?).", (long long)jid);
     return CTL_EV_NONE;
 }
 
@@ -257,7 +250,7 @@ int ctl_wait(int64_t running_job_id, int timeout_ms) {
 
     struct pollfd pfd[2];
     int nfds = 0;
-    pfd[nfds].fd = g_fd;          pfd[nfds].events = POLLIN; nfds++;
+    pfd[nfds].fd = g_fd; pfd[nfds].events = POLLIN; nfds++;
     if (g_stdin_open) {
         pfd[nfds].fd = STDIN_FILENO; pfd[nfds].events = POLLIN; nfds++;
     }

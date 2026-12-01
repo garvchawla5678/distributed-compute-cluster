@@ -172,12 +172,27 @@ static int parse_assign(const char *payload, uint32_t len, job_spec_t *js) {
     return (js->argc > 0) ? 0 : -1;
 }
 
+// Context handed to a per-job thread.
+typedef struct {
+    job_spec_t js;
+    unsigned char *bin;
+    size_t binlen;
+    int is_root;
+    int worker_id;
+} job_ctx_t;
+
+static void *job_thread(void *arg) {
+    job_ctx_t *ctx = (job_ctx_t *)arg;
+    jobrun_execute(&ctx->js, ctx->bin, ctx->binlen, ctx->is_root, ctx->worker_id);
+    wlink_job_accepted(-1);
+    jobrun_free_argv(&ctx->js);
+    free(ctx->bin);
+    free(ctx);
+    return NULL;
+}
+
 enum { SERVE_LOST = 0, SERVE_DRAINED = 1 };
 
-/* Main receive loop. Never blocks for more than ~500 ms without checking
- * stdin / Ctrl+C (drain, Section 9). While a job runs, jobrun_execute() keeps
- * reading the socket via ctl_wait(), so MSG_KILL_JOB is handled immediately
- * (5C) and anything else is queued and handled here afterwards, in order. */
 static int serve(int fd, int worker_id, int is_root) {
     char tag[32];
     snprintf(tag, sizeof tag, "WORKER %d", worker_id);
@@ -190,8 +205,7 @@ static int serve(int fd, int worker_id, int is_root) {
             return SERVE_LOST;
         }
         if (!ctl_has_pending()) {
-            if (ctl_draining()) {
-                /* Nothing running, nothing queued locally: we're done. */
+            if (ctl_draining() && wlink_running_count() == 0 && ctl_wait(-1, OUTPUT_POLL_MS) == CTL_EV_NONE && !ctl_has_pending() && wlink_running_count() == 0) {
                 log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
                 return SERVE_DRAINED;
             }
@@ -239,9 +253,24 @@ static int serve(int fd, int worker_id, int is_root) {
                     free(p2);
                 }
 
-                jobrun_execute(&js, bin, binlen, is_root, worker_id);
-                free(bin);
-                jobrun_free_argv(&js);
+                job_ctx_t *ctx = malloc(sizeof *ctx);
+                if (!ctx) { free(bin); jobrun_free_argv(&js); break; }
+                ctx->js = js;        
+                ctx->bin = bin;     
+                ctx->binlen = binlen;
+                ctx->is_root = is_root;
+                ctx->worker_id = worker_id;
+                pthread_t jt;
+                wlink_job_accepted(+1);
+                if (pthread_create(&jt, NULL, job_thread, ctx) == 0) {
+                    pthread_detach(jt);
+                } else {
+                    wlink_job_accepted(-1);
+                    log_line(tag, "Could not start job thread.");
+                    jobrun_free_argv(&js);
+                    free(bin);
+                    free(ctx);
+                }
                 break;
             }
             default:
@@ -251,19 +280,19 @@ static int serve(int fd, int worker_id, int is_root) {
     }
 }
 
-static _Atomic int g_hb_run = 0;   /* atomic: read by the heartbeat thread, written by main */
+static _Atomic int g_hb_run = 0;   // atomic: read by the heartbeat thread, written by main 
 
 static void *heartbeat_thread(void *arg) {
     (void)arg;
     while (g_hb_run) {
         double load = telem_load_pct();
-        int64_t jid; pid_t pid; uint64_t rl, rss, peak; double cpu; unsigned long fl;
-        int active = wlink_job_snapshot(&jid, &pid, &rl, &rss, &peak, &cpu, &fl);
+        wjob_snap_t snaps[MAX_WORKER_JOBS];
+        int count = wlink_jobs_snapshot(snaps, MAX_WORKER_JOBS);
 
-        char buf[256];
-        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, active ? 1 : 0);
-        if (active && n > 0 && n < (int)sizeof buf) {
-            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)jid, (unsigned long long)rss, (unsigned long long)peak, (long)(cpu * 1000.0), fl);
+        char buf[4096];
+        int n = snprintf(buf, sizeof buf, "%.1f %d\n", load, count);
+        for (int i = 0; i < count && n > 0 && n < (int)sizeof buf; i++) {
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld %llu %llu %ld %lu\n", (long long)snaps[i].job_id, (unsigned long long)snaps[i].rss_kb, (unsigned long long)snaps[i].peak_kb, (long)(snaps[i].cpu_sec * 1000.0), snaps[i].faults);
         }
         if (n > 0) wlink_send(MSG_HEARTBEAT, buf, (uint32_t)n);
 
@@ -291,7 +320,7 @@ int main(int argc, char **argv) {
     clamp_resources(&cfg);
     log_line("WORKER", "Starting. cores:%d ram:%lluMB gpu:%d discovery UDP:%u", cfg.cores, (unsigned long long)cfg.ram_mb, cfg.gpu, (unsigned)cfg.discovery_port);
 
-    ctl_init();   /* Ctrl+C == drain (Section 9) */
+    ctl_init();   
 
     for (;;) {
         ctl_service();
@@ -316,8 +345,9 @@ int main(int argc, char **argv) {
 
         int rc = serve(fd, worker_id, is_root);
 
-        g_hb_run = 0;                 /* heartbeats kept going during the drain */
+        g_hb_run = 0;                 // heartbeats kept going during the drain 
         if (hb_ok) pthread_join(hb, NULL);
+        wlink_kill_all();
         wlink_set_fd(-1);
         ctl_set_connection(-1, worker_id);
         close(fd);
