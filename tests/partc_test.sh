@@ -104,7 +104,7 @@ sleep 1
 check "running job cancel event to owner"     "$T/a.out"   "Job 1 RUNNING -> CANCELLED \(requested by lordz\)"
 check "follow footer printed on cancel"       "$T/a.out"   "^-- Job 1 finished --"
 check "requester got confirmation"            "$T/b.out"   "Job 1 cancelled"
-check "worker SIGKILLed with [OSN_KILLED]"    "$T/w1.log"  "\[OSN_KILLED\] Job 1"
+check "worker SIGKILLed the job"             "$T/w1.log"  "Job 1 killed with SIGKILL \(cancel requested"
 check "worker reaped + reported CANCELLED"    "$T/w1.log"  "Job 1 CANCELLED"
 check "scheduler freed resources on confirm"  "$T/sched.log" "Job 1 kill confirmed by Worker"
 echo "nodes" >&4; sleep 1

@@ -312,7 +312,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             cancelled = 1;
             killed_by_us = 1;
             kill_reason = "Cancelled by user (killed by worker)";
-            log_line(tag, "[OSN_KILLED] Job %lld killed with SIGKILL (cancel requested by scheduler).",
+            log_line(tag, "Job %lld killed with SIGKILL (cancel requested by scheduler).",
                      (long long)js->job_id);
         } else if (ev == CTL_EV_CONN_LOST && !conn_lost) {
             kill(-pid, SIGKILL);
@@ -320,7 +320,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             conn_lost = 1;
             killed_by_us = 1;
             kill_reason = "Worker lost connection to scheduler";
-            log_line(tag, "[OSN_KILLED] Job %lld killed: lost connection to scheduler.",
+            log_line(tag, "Job %lld killed with SIGKILL (lost connection to scheduler).",
                      (long long)js->job_id);
         } else if (ev == CTL_EV_CONN_LOST) {
             usleep(50 * 1000);        /* socket is dead; just wait for the reap */
