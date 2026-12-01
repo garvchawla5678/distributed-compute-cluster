@@ -219,7 +219,7 @@ static int cancel_pending_job(int64_t job_id, wjob_kill_reason_t reason, const c
     return 0;
 }
 
-static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t running_job_id) {
+static int handle_incoming(uint32_t type, void *payload, uint32_t len) {
     if (type != MSG_KILL_JOB) {
         pend_push(type, payload, len);    
         return CTL_EV_NONE;
@@ -242,26 +242,19 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t r
         reason = WJOB_KILL_PREEMPT;
     }
 
-    (void)running_job_id;
     if (jid > 0) {
-        int kr = wlink_job_request_kill(jid, reason);
-        if (kr > 0) {
-            if (reason == WJOB_KILL_PREEMPT) {
-                log_line(t, "Job %lld killed with SIGKILL (preempted by higher-priority job).", (long long)jid);
-            } else {
-                log_line(t, "Job %lld killed with SIGKILL (cancel requested by scheduler).", (long long)jid);
-            }
+        if (wlink_job_request_kill(jid, reason) > 0) {
+            log_line(t, "[OSN_KILLED] Job %lld killed with SIGKILL (%s).", (long long)jid,
+                     reason == WJOB_KILL_PREEMPT ? "preempted by higher-priority job" : "cancel requested by scheduler");
             return CTL_EV_NONE;
         }
-        if (cancel_pending_job(jid, reason, t)) {
-            return CTL_EV_NONE;
-        }
+        if (cancel_pending_job(jid, reason, t)) return CTL_EV_NONE;
     }
     log_line(t, "KILL_JOB for job %lld ignored (not running here; already finished?).", (long long)jid);
     return CTL_EV_NONE;
 }
 
-int ctl_wait(int64_t running_job_id, int timeout_ms) {
+int ctl_wait(int timeout_ms) {
     ctl_service();
     if (g_conn_lost) return CTL_EV_CONN_LOST;
 
@@ -291,7 +284,7 @@ int ctl_wait(int64_t running_job_id, int timeout_ms) {
             g_conn_lost = 1;
             return CTL_EV_CONN_LOST;
         }
-        return handle_incoming(type, payload, len, running_job_id);
+        return handle_incoming(type, payload, len);
     }
     return CTL_EV_NONE;
 }

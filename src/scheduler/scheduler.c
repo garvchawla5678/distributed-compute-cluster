@@ -2,6 +2,8 @@
 #include "job_queue.h"
 #include "worker_table.h"
 #include "client_table.h"
+#include "deps.h"
+#include "cron.h"
 #include "../common/log.h"
 #include "../common/net.h"
 #include "../common/protocol.h"
@@ -219,6 +221,13 @@ static void *scheduler_loop_thread(void *arg) {
 
     pthread_mutex_lock(&g_state_mutex);
     while (g_running) {
+        /* Section 8 safety net: any path that finished a job without calling
+         * deps_resolve() itself (e.g. future preemption code) is caught here. */
+        pthread_mutex_unlock(&g_state_mutex);
+        deps_resolve();
+        cron_tick();          /* Section 12: inject due cron copies (~once a second) */
+        pthread_mutex_lock(&g_state_mutex);
+
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
 
@@ -313,6 +322,7 @@ static void *scheduler_loop_thread(void *arg) {
                              (unsigned long long)plan.job_id);
                     ct_send_event(plan.username, ev);
                     ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
+                    deps_resolve();                         /* Section 8 */
 
                     pthread_mutex_lock(&g_state_mutex);
                     idx = 0;

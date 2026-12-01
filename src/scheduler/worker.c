@@ -1,6 +1,7 @@
 #include "worker_table.h"
 #include "job_queue.h"
 #include "client_table.h"
+#include "deps.h"
 #include "sched_state.h"
 #include "../common/log.h"
 #include "../common/net.h"
@@ -360,6 +361,11 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
         ct_finish_log_followers((uint64_t)jid);
     }
 
+    /* Section 8: a finished job may release (or cancel) jobs waiting on it.
+     * Called here, after the COMPLETED/FAILED event, so the owner sees
+     * "Job 1 COMPLETED" before "Job 2 moved from WAITING to QUEUED". */
+    if (valid_transition || cancel_confirmed) deps_resolve();
+
     free(buf);
 }
 
@@ -479,6 +485,10 @@ static void emit_dead_worker_notifications(int worker_id, const char *reason,
         }
     }
     free(rescued);
+
+    /* Section 8: a job that just went FAILED_PERMANENT breaks everything
+     * waiting on it. Covers both a disconnect and a heartbeat timeout. */
+    if (nrescued > 0) deps_resolve();
 }
 
 void wt_check_heartbeats(void) {
@@ -493,7 +503,7 @@ void wt_check_heartbeats(void) {
         int nrescued;
     } hb_event_t;
 
-    hb_event_t events[MAX_WORKERS];
+    static hb_event_t events[MAX_WORKERS];  /* ~1 MB: too big for a macOS thread stack */
     int nev = 0;
     int any_state_change = 0;
 

@@ -265,12 +265,12 @@ static int serve(int fd, int worker_id, int is_root) {
         }
         if (!ctl_has_pending()) {
             if (ctl_draining() && wlink_running_count() == 0 &&
-                ctl_wait(-1, OUTPUT_POLL_MS) == CTL_EV_NONE &&
+                ctl_wait(OUTPUT_POLL_MS) == CTL_EV_NONE &&
                 !ctl_has_pending() && wlink_running_count() == 0) {
                 log_line(tag, "Drain complete (0 active jobs). Exiting gracefully.");
                 return SERVE_DRAINED;
             }
-            ctl_wait(-1, OUTPUT_POLL_MS);
+            ctl_wait(OUTPUT_POLL_MS);
             continue;
         }
 

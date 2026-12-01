@@ -88,6 +88,7 @@ void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
             // Kill arrived right during fork(): terminate immediately.
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
+            log_line("WORKER", "[OSN_KILLED] Job %lld killed with SIGKILL (kill arrived during fork).", (long long)job_id);
         }
     } else {
         slot = alloc_slot_locked();
@@ -161,10 +162,6 @@ wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id) {
     return reason;
 }
 
-int wlink_job_cancel_requested(int64_t job_id) {
-    return wlink_job_kill_reason(job_id) != WJOB_KILL_NONE;
-}
-
 int wlink_jobs_snapshot(wjob_snap_t out[], int max) {
     int n = 0;
     pthread_mutex_lock(&g_jobs_lock);
@@ -215,6 +212,6 @@ void wlink_kill_all(void) {
     pthread_mutex_unlock(&g_jobs_lock);
 
     for (int i = 0; i < nkilled; i++) {
-        log_line("WORKER", "Job %lld killed with SIGKILL (scheduler connection lost).", (long long)killed_ids[i]);
+        log_line("WORKER", "[OSN_KILLED] Job %lld killed with SIGKILL (scheduler connection lost).", (long long)killed_ids[i]);
     }
 }

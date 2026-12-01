@@ -134,17 +134,17 @@ static int copy_file_to(const char *src_path, const char *dst_path, int *missing
     return 0;
 }
 
+static const char *kill_text(wjob_kill_reason_t wk) {
+    return wk == WJOB_KILL_PREEMPT ? "Preempted by higher-priority job" : "Cancelled by user (killed by worker)";
+}
+
 static int handle_pre_fork_kill(const job_spec_t *js, const char *tag, const char *jobdir, const char *binpath, int has_bin) {
     wjob_kill_reason_t wk = wlink_job_kill_reason(js->job_id);
     if (wk == WJOB_KILL_NONE) return 0;
 
-    if (wk == WJOB_KILL_PREEMPT) {
-        log_line(tag, "Job %lld PREEMPTED (before fork; resources freed).", (long long)js->job_id);
-        send_result(js->job_id, RESULT_PREEMPTED, -1, "Preempted by higher-priority job");
-    } else {
-        log_line(tag, "Job %lld CANCELLED (before fork; resources freed).", (long long)js->job_id);
-        send_result(js->job_id, RESULT_CANCELLED, -1, "Cancelled by user (killed by worker)");
-    }
+    int pre = (wk == WJOB_KILL_PREEMPT);
+    log_line(tag, "Job %lld %s (before fork; resources freed).", (long long)js->job_id, pre ? "PREEMPTED" : "CANCELLED");
+    send_result(js->job_id, pre ? RESULT_PREEMPTED : RESULT_CANCELLED, -1, kill_text(wk));
     wlink_job_end(js->job_id);
     if (has_bin && binpath[0] != '\0') unlink(binpath);
     rmdir(jobdir);
@@ -331,26 +331,12 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             char diag[256];
 
             /* control.c may have SIGKILLed it between two of our polls. */
-            if (!killed_by_us) {
-                wjob_kill_reason_t wk = wlink_job_kill_reason(js->job_id);
-                if (wk == WJOB_KILL_PREEMPT) {
-                    req_kill = WJOB_KILL_PREEMPT;
-                    kill_reason = "Preempted by higher-priority job";
-                } else if (wk == WJOB_KILL_CANCEL) {
-                    req_kill = WJOB_KILL_CANCEL;
-                    kill_reason = "Cancelled by user (killed by worker)";
-                }
-            }
+            if (!killed_by_us && (req_kill = wlink_job_kill_reason(js->job_id)) != WJOB_KILL_NONE)
+                kill_reason = kill_text(req_kill);
 
-            if (req_kill == WJOB_KILL_PREEMPT) {
-                outcome = RESULT_PREEMPTED;
-                snprintf(diag, sizeof diag, "%s", kill_reason);
-                code = -1;
-            } else if (req_kill == WJOB_KILL_CANCEL) {
-                outcome = RESULT_CANCELLED;
-                snprintf(diag, sizeof diag, "%s", kill_reason);
-                code = -1;
-            } else if (killed_by_us) {
+            if (req_kill != WJOB_KILL_NONE || killed_by_us) {
+                outcome = req_kill == WJOB_KILL_PREEMPT ? RESULT_PREEMPTED
+                        : req_kill == WJOB_KILL_CANCEL  ? RESULT_CANCELLED : RESULT_FAILED;
                 snprintf(diag, sizeof diag, "%s", kill_reason);
                 code = -1;
             } else if (WIFEXITED(status)) {
@@ -407,7 +393,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 req_kill = wk;
-                kill_reason = (wk == WJOB_KILL_PREEMPT) ? "Preempted by higher-priority job" : "Cancelled by user (killed by worker)";
+                kill_reason = kill_text(wk);
             }
         }
 
@@ -418,7 +404,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             killed_by_us = 1;
             snprintf(timeout_reason, sizeof timeout_reason, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
             kill_reason = timeout_reason;
-            log_line(tag, "Job %lld: %s", (long long)js->job_id, timeout_reason);
+            log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, timeout_reason);
         }
 
 #if defined(__APPLE__)
@@ -430,7 +416,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
                 kill_reason = "Memory limit exceeded";
-                log_line(tag, "Job %lld: %s", (long long)js->job_id, kill_reason);
+                log_line(tag, "[OSN_KILLED] Job %lld: %s", (long long)js->job_id, kill_reason);
             }
         }
 #endif

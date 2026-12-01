@@ -39,6 +39,7 @@ void jq_destroy(void) {
     for (size_t i = 0; i < g_jq.job_count; i++) {
         if (g_jq.jobs[i]) {
             free(g_jq.jobs[i]->log_buf);
+            free(g_jq.jobs[i]->deps);
             free(g_jq.jobs[i]);
         }
     }
@@ -64,10 +65,119 @@ static int push_queued_id_locked(uint64_t job_id) {
     return 0;
 }
 
-submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
-                          int gpu, int transfer, const char *username,
-                          const char *src_path, const char *cmd,
-                          uint64_t *out_job_id) {
+size_t jq_job_count_locked(void) {
+    return g_jq.job_count;
+}
+
+static int dep_is_broken(job_state_t s) {
+    return s == JOB_FAILED || s == JOB_FAILED_PERMANENT || s == JOB_CANCELLED;
+}
+
+int jq_dep_verdict_locked(const sched_job_t *job, uint64_t *bad_id) {
+    int all_done = 1;
+    for (int i = 0; i < job->ndeps; i++) {
+        const sched_job_t *d = jq_find_locked(job->deps[i]);
+        if (!d) continue;                       /* can't happen: ids never vanish */
+        if (dep_is_broken(d->state)) {
+            if (bad_id) *bad_id = d->job_id;
+            return -1;
+        }
+        if (d->state != JOB_COMPLETED) all_done = 0;
+    }
+    return all_done ? 1 : 0;
+}
+
+static int add_dep_unique(uint64_t **arr, int *n, int *cap, uint64_t id) {
+    for (int i = 0; i < *n; i++) if ((*arr)[i] == id) return 0;
+    if (*n >= 4096) return -1;
+    if (*n >= *cap) {
+        int nc = *cap ? *cap * 2 : 8;
+        uint64_t *t = realloc(*arr, (size_t)nc * sizeof **arr);
+        if (!t) return -1;
+        *arr = t;
+        *cap = nc;
+    }
+    (*arr)[(*n)++] = id;
+    return 0;
+}
+
+/* Parse "1,2,g3" against the CURRENT job table (Section 8: groups are resolved
+ * at submit time). Caller MUST hold g_state_mutex. 0 = ok, -1 = error (msg set). */
+static int resolve_deps_locked(const char *spec, uint64_t **out, int *out_n,
+                               char *err, size_t err_sz) {
+    *out = NULL;
+    *out_n = 0;
+    if (!spec || !*spec) return 0;
+
+    int cap = 0;
+    const char *p = spec;
+    while (*p) {
+        const char *e = strchr(p, ',');
+        size_t tl = e ? (size_t)(e - p) : strlen(p);
+        char tok[32];
+        if (tl == 0 || tl >= sizeof tok) {
+            snprintf(err, err_sz, "Bad -depends-on list '%s'.", spec);
+            goto fail;
+        }
+        memcpy(tok, p, tl);
+        tok[tl] = '\0';
+
+        int is_group = (tok[0] == 'g' || tok[0] == 'G');
+        const char *num = is_group ? tok + 1 : tok;
+        char *end = NULL;
+        unsigned long long v = strtoull(num, &end, 10);
+        if (*num == '\0' || *end != '\0' || v == 0) {
+            snprintf(err, err_sz, "Bad dependency '%s' (use a job id or g<group id>).", tok);
+            goto fail;
+        }
+
+        if (is_group) {
+            int found = 0;
+            for (size_t i = 0; i < g_jq.job_count; i++) {
+                sched_job_t *j = g_jq.jobs[i];
+                if (j && (unsigned long long)j->group_id == v) {
+                    if (add_dep_unique(out, out_n, &cap, j->job_id) != 0) {
+                        snprintf(err, err_sz, "Too many dependencies.");
+                        goto fail;
+                    }
+                    found = 1;
+                }
+            }
+            if (!found) {
+                snprintf(err, err_sz, "Group %llu does not exist.", v);
+                goto fail;
+            }
+        } else {
+            if (!jq_find_locked((uint64_t)v)) {
+                snprintf(err, err_sz, "Job %llu does not exist.", v);
+                goto fail;
+            }
+            if (add_dep_unique(out, out_n, &cap, (uint64_t)v) != 0) {
+                snprintf(err, err_sz, "Too many dependencies.");
+                goto fail;
+            }
+        }
+        if (!e) break;
+        p = e + 1;
+        if (*p == '\0') {
+            snprintf(err, err_sz, "Bad -depends-on list '%s' (trailing comma).", spec);
+            goto fail;
+        }
+    }
+    return 0;
+fail:
+    free(*out);
+    *out = NULL;
+    *out_n = 0;
+    return -1;
+}
+
+submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
+                             job_state_t *out_state, char *info, size_t info_sz) {
+    if (info && info_sz) info[0] = '\0';
+    char dummy[8];
+    if (!info || info_sz == 0) { info = dummy; info_sz = sizeof dummy; }
+
     sched_job_t *job = calloc(1, sizeof(sched_job_t));
     if (!job) return SUBMIT_QUEUE_FULL;
 
@@ -75,17 +185,18 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
     timespec_now(&now);
 
     job->worker_id = -1;
-    job->cores = cores;
-    job->ram_mb = ram_mb;
-    job->time_sec = time_sec;
-    job->prio = prio;
-    job->last_logged_eff_prio = prio;
-    job->gpu = gpu;
-    job->transfer = transfer;
-    snprintf(job->username, sizeof job->username, "%s", username ? username : "unknown");
-    if (src_path) snprintf(job->src_path, sizeof job->src_path, "%s", src_path);
-    snprintf(job->cmd, sizeof job->cmd, "%s", cmd ? cmd : "");
-    job->state = JOB_QUEUED;
+    job->cores = sp->cores;
+    job->ram_mb = sp->ram_mb;
+    job->time_sec = sp->time_sec;
+    job->prio = sp->prio;
+    job->last_logged_eff_prio = sp->prio;
+    job->gpu = sp->gpu;
+    job->transfer = sp->transfer;
+    snprintf(job->username, sizeof job->username, "%s", sp->username ? sp->username : "unknown");
+    if (sp->src_path) snprintf(job->src_path, sizeof job->src_path, "%s", sp->src_path);
+    snprintf(job->cmd, sizeof job->cmd, "%s", sp->cmd ? sp->cmd : "");
+    job->group_id = sp->group_id > 0 ? sp->group_id : 0;
+    job->preemptible = sp->preemptible ? 1 : 0;
     job->submitted_at = now;
     job->queued_at = now;
     job->attempt = 1;
@@ -93,8 +204,31 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
 
     pthread_mutex_lock(&g_state_mutex);
 
-    if (g_jq.queued_count >= QUEUE_CAPACITY) {
+    /* Section 8: resolve dependencies against the table as it is RIGHT NOW. */
+    if (resolve_deps_locked(sp->depends_on, &job->deps, &job->ndeps, info, info_sz) != 0) {
         pthread_mutex_unlock(&g_state_mutex);
+        free(job);
+        return SUBMIT_BAD_REQUEST;
+    }
+
+    uint64_t bad = 0;
+    int verdict = job->ndeps ? jq_dep_verdict_locked(job, &bad) : 1;
+    if (verdict > 0) {
+        job->state = JOB_QUEUED;
+    } else if (verdict == 0) {
+        job->state = JOB_WAITING;
+    } else {
+        const sched_job_t *bj = jq_find_locked(bad);
+        job->state = JOB_CANCELLED;
+        snprintf(job->diagnosis, sizeof job->diagnosis, "dependency Job %llu %s",
+                 (unsigned long long)bad, bj ? osn_job_state_name(bj->state) : "FAILED");
+    }
+
+    /* Only jobs that enter the queue now count against its capacity (4A).
+     * WAITING jobs join later via jq_requeue_locked(), which never drops. */
+    if (job->state == JOB_QUEUED && g_jq.queued_count >= QUEUE_CAPACITY) {
+        pthread_mutex_unlock(&g_state_mutex);
+        free(job->deps);
         free(job);
         return SUBMIT_QUEUE_FULL;
     }
@@ -104,6 +238,7 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
         sched_job_t **tmp = realloc(g_jq.jobs, new_cap * sizeof(sched_job_t *));
         if (!tmp) {
             pthread_mutex_unlock(&g_state_mutex);
+            free(job->deps);
             free(job);
             return SUBMIT_QUEUE_FULL;
         }
@@ -114,20 +249,75 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
     job->job_id = g_jq.next_job_id++;
     job->submit_seq = g_jq.next_submit_seq++;
 
-    if (push_queued_id_locked(job->job_id) != 0) {
+    if (job->state == JOB_QUEUED && push_queued_id_locked(job->job_id) != 0) {
         g_jq.next_job_id--;
         g_jq.next_submit_seq--;
         pthread_mutex_unlock(&g_state_mutex);
+        free(job->deps);
         free(job);
         return SUBMIT_QUEUE_FULL;
     }
 
     g_jq.jobs[g_jq.job_count++] = job;
     if (out_job_id) *out_job_id = job->job_id;
+    if (out_state) *out_state = job->state;
+
+    if (job->state == JOB_WAITING) {
+        size_t off = 0;
+        for (int i = 0; i < job->ndeps && off + 24 < info_sz; i++) {
+            int w = snprintf(info + off, info_sz - off, "%s%llu", i ? "," : "",
+                             (unsigned long long)job->deps[i]);
+            if (w > 0) off += (size_t)w;
+        }
+    } else if (job->state == JOB_CANCELLED) {
+        snprintf(info, info_sz, "%s", job->diagnosis);
+    }
 
     pthread_mutex_unlock(&g_state_mutex);
-
     return SUBMIT_OK;
+}
+
+/* Milestone 1 entry point, kept so existing callers still compile. */
+submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
+                          int gpu, int transfer, const char *username,
+                          const char *src_path, const char *cmd,
+                          uint64_t *out_job_id) {
+    submit_spec_t sp;
+    memset(&sp, 0, sizeof sp);
+    sp.cores = cores; sp.ram_mb = ram_mb; sp.time_sec = time_sec; sp.prio = prio;
+    sp.gpu = gpu; sp.transfer = transfer; sp.username = username;
+    sp.src_path = src_path; sp.cmd = cmd;
+    return jq_submit_ex(&sp, out_job_id, NULL, NULL, 0);
+}
+
+size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz) {
+    size_t off = 0;
+    if (!buf || sz == 0) return 0;
+    buf[0] = '\0';
+#define APPEND(...) do { int _w = snprintf(buf + off, sz - off, __VA_ARGS__); \
+                         if (_w > 0) off = (off + (size_t)_w < sz) ? off + (size_t)_w : sz - 1; } while (0)
+
+    pthread_mutex_lock(&g_state_mutex);
+    const sched_job_t *j = jq_find_locked(job_id);
+    if (j) {
+        if (j->ndeps > 0) {
+            APPEND("%s", j->state == JOB_WAITING ? "Waiting on: " : "Depends on: ");
+            for (int i = 0; i < j->ndeps && off + 48 < sz; i++) {
+                const sched_job_t *d = jq_find_locked(j->deps[i]);
+                APPEND("%sJob %llu (%s)", i ? ", " : "", (unsigned long long)j->deps[i],
+                       d ? osn_job_state_name(d->state) : "?");
+            }
+            APPEND("\n");
+        }
+        if (j->group_id > 0) APPEND("Group: %d\n", j->group_id);
+        if (j->preemptible) APPEND("Preemptible: yes\n");
+        if (j->diagnosis[0] && j->state != JOB_COMPLETED && j->state != JOB_RUNNING &&
+            j->state != JOB_QUEUED && j->state != JOB_WAITING)
+            APPEND("Reason: %s\n", j->diagnosis);
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+#undef APPEND
+    return off;
 }
 
 int jq_requeue_locked(uint64_t job_id) {
