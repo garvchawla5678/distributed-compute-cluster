@@ -13,21 +13,20 @@
 #include <string.h>
 #include <unistd.h>
 
-// State 
+// State
 static volatile sig_atomic_t g_sigint = 0;
 
 static int g_fd = -1;
 static int g_worker_id = 0;
 static int g_draining = 0;
 static int g_conn_lost = 0;
-static int64_t g_running_job = -1;
 static int g_stdin_open = 1;
 
 
-static char g_line[512];
+static char   g_line[512];
 static size_t g_line_len = 0;
 
-// Deferred scheduler messages.
+/* Deferred scheduler messages (FIFO). */
 typedef struct pend {
     uint32_t type;
     uint32_t len;
@@ -51,11 +50,11 @@ void ctl_init(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sigint;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;               // no SA_RESTART: poll() wakes up with EINTR
+    sa.sa_flags = 0;               /* no SA_RESTART: poll() wakes up with EINTR */
     sigaction(SIGINT, &sa, NULL);
 
     /* A backgrounded worker (./worker ... &) reading the terminal would get
-     stopped by SIGTTIN; ignoring it makes read() fail with EIO instead. */
+     * stopped by SIGTTIN; ignoring it makes read() fail with EIO instead. */
     signal(SIGTTIN, SIG_IGN);
 }
 
@@ -82,17 +81,15 @@ void ctl_set_connection(int sched_fd, int worker_id) {
     g_fd = sched_fd;
     g_worker_id = worker_id;
     g_conn_lost = 0;
-    g_running_job = -1;
 }
 
 int ctl_send(uint32_t type, const void *payload, uint32_t len) {
     return wlink_send(type, payload, len);
 }
 
-void ctl_set_running(int64_t job_id) { g_running_job = job_id; }
-int ctl_draining(void) { return g_draining; }
-int ctl_conn_lost(void) { return g_conn_lost; }
-int ctl_has_pending(void) { return g_head != NULL; }
+int  ctl_draining(void)    { return g_draining; }
+int  ctl_conn_lost(void)   { return g_conn_lost; }
+int  ctl_has_pending(void) { return g_head != NULL; }
 
 static int pending_assigns(void) {
     int n = 0;
@@ -106,7 +103,7 @@ static int pending_assigns(void) {
 static void begin_drain(const char *how) {
     char t[32];
     tag(t, sizeof t);
-    int active = (g_running_job >= 0 ? 1 : 0) + pending_assigns();
+    int active = wlink_running_count() + pending_assigns();
 
     if (g_draining) {
         log_line(t, "Already draining (%d active job%s). Waiting for %s to finish.", active, active == 1 ? "" : "s", active == 1 ? "it" : "them");
@@ -130,7 +127,7 @@ static void handle_stdin_line(char *line) {
     while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = '\0';
     if (*s == '\0') return;
 
-    if (strcmp(s, "drain") == 0) { 
+    if (strcmp(s, "drain") == 0) {
         begin_drain("locally");
     } else {
         char t[32];
@@ -170,7 +167,7 @@ void ctl_service(void) {
     }
 }
 
-// Section 5C: kill while busy 
+// kill while busy
 
 static int64_t assign_job_id(const pend_t *p, int *transfer) {
     long long jid = -1;
@@ -186,9 +183,7 @@ static int64_t assign_job_id(const pend_t *p, int *transfer) {
     return (int64_t)jid;
 }
 
-/* A kill for a job we were sent but haven't started: drop it (and its binary)
- * from the queue and report it as cancelled. Returns 1 if found. */
-static int cancel_pending_job(int64_t job_id) {
+static int cancel_pending_job(int64_t job_id, wjob_kill_reason_t reason, const char *t) {
     pend_t *prev = NULL;
     for (pend_t *p = g_head; p; prev = p, p = p->next) {
         if (p->type != MSG_ASSIGN_JOB) continue;
@@ -196,7 +191,7 @@ static int cancel_pending_job(int64_t job_id) {
         if (assign_job_id(p, &transfer) != job_id) continue;
 
         pend_t *after = p->next;
-        if (transfer && after && after->type == MSG_BINARY_CHUNK &&
+        if (transfer == 1 && after && after->type == MSG_BINARY_CHUNK &&
             strtoll((const char *)after->payload, NULL, 10) == job_id) {
             pend_t *nx = after->next;
             free(after->payload);
@@ -208,6 +203,17 @@ static int cancel_pending_job(int64_t job_id) {
         free(p);
         g_tail = NULL;                        
         for (pend_t *q = g_head; q; q = q->next) g_tail = q;
+
+        char res[160];
+        int rn = 0;
+        if (reason == WJOB_KILL_PREEMPT) {
+            log_line(t, "Job %lld preempted before it started (removed from local queue).", (long long)job_id);
+            rn = snprintf(res, sizeof res, "%lld PREEMPTED -1 Preempted by higher-priority job\n", (long long)job_id);
+        } else {
+            log_line(t, "Job %lld cancelled before it started (removed from local queue).", (long long)job_id);
+            rn = snprintf(res, sizeof res, "%lld CANCELLED -1 Cancelled before start\n", (long long)job_id);
+        }
+        if (rn > 0) ctl_send(MSG_JOB_RESULT, res, (uint32_t)rn);
         return 1;
     }
     return 0;
@@ -221,24 +227,35 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len, int64_t r
 
     char t[32];
     tag(t, sizeof t);
-    char idbuf[32] = "";
-    size_t n = len < sizeof idbuf - 1 ? len : sizeof idbuf - 1;
-    if (payload) memcpy(idbuf, payload, n);
-    idbuf[n] = '\0';
+    char kbuf[64] = "";
+    size_t n = len < sizeof kbuf - 1 ? len : sizeof kbuf - 1;
+    if (payload && n > 0) memcpy(kbuf, payload, n);
+    kbuf[n] = '\0';
     free(payload);
-    int64_t jid = strtoll(idbuf, NULL, 10);
+
+    long long jid_ll = 0;
+    char reason_str[32] = "";
+    int parsed = sscanf(kbuf, "%lld %31s", &jid_ll, reason_str);
+    int64_t jid = (parsed >= 1) ? (int64_t)jid_ll : 0;
+    wjob_kill_reason_t reason = WJOB_KILL_CANCEL;
+    if (parsed >= 2 && strcmp(reason_str, "PREEMPT") == 0) {
+        reason = WJOB_KILL_PREEMPT;
+    }
 
     (void)running_job_id;
-    if (jid > 0 && wlink_job_request_kill(jid)) {
-        log_line(t, "Job %lld killed with SIGKILL (cancel requested by scheduler).", (long long)jid);
-        return CTL_EV_NONE;
-    }
-    if (jid > 0 && cancel_pending_job(jid)) {
-        log_line(t, "Job %lld cancelled before it started (removed from local queue).", (long long)jid);
-        char res[128];
-        int rn = snprintf(res, sizeof res, "%lld CANCELLED -1 Cancelled before start\n", (long long)jid);
-        ctl_send(MSG_JOB_RESULT, res, (uint32_t)rn);
-        return CTL_EV_NONE;
+    if (jid > 0) {
+        int kr = wlink_job_request_kill(jid, reason);
+        if (kr > 0) {
+            if (reason == WJOB_KILL_PREEMPT) {
+                log_line(t, "Job %lld killed with SIGKILL (preempted by higher-priority job).", (long long)jid);
+            } else {
+                log_line(t, "Job %lld killed with SIGKILL (cancel requested by scheduler).", (long long)jid);
+            }
+            return CTL_EV_NONE;
+        }
+        if (cancel_pending_job(jid, reason, t)) {
+            return CTL_EV_NONE;
+        }
     }
     log_line(t, "KILL_JOB for job %lld ignored (not running here; already finished?).", (long long)jid);
     return CTL_EV_NONE;
