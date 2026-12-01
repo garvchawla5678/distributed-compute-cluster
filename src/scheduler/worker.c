@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static sched_worker_t g_workers[MAX_WORKERS];
@@ -40,15 +41,6 @@ sched_worker_t *wt_get_slot_locked(int slot_idx) {
     return &g_workers[slot_idx];
 }
 
-static int wt_find_slot_by_id_locked(int worker_id) {
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        if (g_workers[i].in_use && g_workers[i].worker_id == worker_id) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 static int wt_alloc_slot_locked(void) {
     int dead_slot = -1;
     for (int i = 0; i < MAX_WORKERS; i++) {
@@ -56,6 +48,29 @@ static int wt_alloc_slot_locked(void) {
         if (g_workers[i].state == WORKER_DEAD && dead_slot < 0) dead_slot = i;
     }
     return dead_slot; /* reuse a DEAD slot only if table is full */
+}
+
+/* Returns non-zero if `cand` is strictly preferred over `curr` per
+ * Section 4D and Order of Scheduling Decisions step 4:
+ *   (a) Idle (0 running jobs) over busy
+ *   (b) Lowest CPU load (Section 4D)
+ *   (c) Fewest running jobs (Section 4D)
+ *   (d) Most free cores, then lowest worker_id (deterministic tiebreak) */
+static int is_better_worker(const sched_worker_t *cand, const sched_worker_t *curr) {
+    int cand_idle = (cand->running_jobs == 0);
+    int curr_idle = (curr->running_jobs == 0);
+    if (cand_idle != curr_idle) return cand_idle;
+
+    if (cand->cpu_load != curr->cpu_load) {
+        return cand->cpu_load < curr->cpu_load;
+    }
+    if (cand->running_jobs != curr->running_jobs) {
+        return cand->running_jobs < curr->running_jobs;
+    }
+    if (cand->free_cores != curr->free_cores) {
+        return cand->free_cores > curr->free_cores;
+    }
+    return cand->worker_id < curr->worker_id;
 }
 
 int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
@@ -67,33 +82,53 @@ int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
         if (w->free_cores < cores || w->free_ram_mb < ram_mb || w->free_gpu < gpu) {
             continue;
         }
-        if (best < 0) {
-            best = i;
-            continue;
-        }
-        sched_worker_t *bw = &g_workers[best];
-        /* Prefer idle over busy, then fewest running jobs, then most free cores, then lowest ID. */
-        int w_idle = (w->running_jobs == 0);
-        int b_idle = (bw->running_jobs == 0);
-        if (w_idle != b_idle) {
-            if (w_idle) best = i;
-        } else if (w->running_jobs != bw->running_jobs) {
-            if (w->running_jobs < bw->running_jobs) best = i;
-        } else if (w->free_cores != bw->free_cores) {
-            if (w->free_cores > bw->free_cores) best = i;
-        } else if (w->worker_id < bw->worker_id) {
+        if (best < 0 || is_better_worker(w, &g_workers[best])) {
             best = i;
         }
     }
 
     if (best >= 0 && reason && rsz > 0) {
+        int runner_up = -1;
+        for (int i = 0; i < MAX_WORKERS; i++) {
+            if (i == best) continue;
+            sched_worker_t *w = &g_workers[i];
+            if (!w->in_use || !w->ready || w->state != WORKER_ALIVE) continue;
+            if (w->free_cores < cores || w->free_ram_mb < ram_mb || w->free_gpu < gpu) {
+                continue;
+            }
+            if (runner_up < 0 || is_better_worker(w, &g_workers[runner_up])) {
+                runner_up = i;
+            }
+        }
+
         sched_worker_t *bw = &g_workers[best];
-        if (bw->running_jobs == 0) {
-            snprintf(reason, rsz, "idle, free %dc/%lluMB/%dg",
-                     bw->free_cores, (unsigned long long)bw->free_ram_mb, bw->free_gpu);
+        if (runner_up >= 0) {
+            sched_worker_t *ru = &g_workers[runner_up];
+            if (bw->running_jobs == 0 && ru->running_jobs > 0) {
+                snprintf(reason, rsz,
+                         "chosen over %d: idle vs %d jobs, CPU %.0f%% vs %.0f%%",
+                         ru->worker_id, ru->running_jobs, bw->cpu_load, ru->cpu_load);
+            } else if (bw->cpu_load != ru->cpu_load) {
+                if ((int)(bw->cpu_load + 0.5) != (int)(ru->cpu_load + 0.5)) {
+                    snprintf(reason, rsz, "chosen over %d: CPU %.0f%% vs %.0f%%",
+                             ru->worker_id, bw->cpu_load, ru->cpu_load);
+                } else {
+                    snprintf(reason, rsz, "chosen over %d: CPU %.1f%% vs %.1f%%",
+                             ru->worker_id, bw->cpu_load, ru->cpu_load);
+                }
+            } else if (bw->running_jobs != ru->running_jobs) {
+                snprintf(reason, rsz,
+                         "chosen over %d: %d jobs vs %d jobs, CPU %.0f%%",
+                         ru->worker_id, bw->running_jobs, ru->running_jobs, bw->cpu_load);
+            } else {
+                snprintf(reason, rsz,
+                         "chosen over %d: CPU %.0f%% vs %.0f%%, %d jobs",
+                         ru->worker_id, bw->cpu_load, ru->cpu_load, bw->running_jobs);
+            }
         } else {
-            snprintf(reason, rsz, "fewest jobs (%d), free %dc/%lluMB/%dg",
-                     bw->running_jobs, bw->free_cores,
+            snprintf(reason, rsz,
+                     "only qualifying worker, CPU %.0f%%, %d running, free %dc/%lluMB/%dg",
+                     bw->cpu_load, bw->running_jobs, bw->free_cores,
                      (unsigned long long)bw->free_ram_mb, bw->free_gpu);
         }
     }
@@ -133,8 +168,10 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
 }
 
 int wt_send_kill(int worker_id, uint64_t job_id) {
+    int slot = -1;
     pthread_mutex_lock(&g_state_mutex);
-    int slot = wt_find_slot_by_id_locked(worker_id);
+    for (int i = 0; i < MAX_WORKERS; i++)
+        if (g_workers[i].in_use && g_workers[i].worker_id == worker_id) { slot = i; break; }
     pthread_mutex_unlock(&g_state_mutex);
     if (slot < 0) return -1;
 
@@ -332,78 +369,100 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
     free(buf);
 }
 
-static void handle_worker_disconnect(int slot_idx, int worker_id) {
-    typedef struct {
-        uint64_t job_id;
-        char owner[MAX_NAME];
-        int requeued;
-    } rescued_t;
+typedef struct {
+    uint64_t job_id;
+    char owner[MAX_NAME];
+    int failed_attempt;
+    int requeued;
+} rescued_job_t;
 
-    rescued_t rescued[64];
-    int nrescued = 0;
+static void add_unique_owner(char owners[][MAX_NAME], int *nowners, int cap, const char *name) {
+    if (!name || !*name || *nowners >= cap) return;
+    for (int i = 0; i < *nowners; i++) {
+        if (strcmp(owners[i], name) == 0) return;
+    }
+    snprintf(owners[*nowners], MAX_NAME, "%s", name);
+    (*nowners)++;
+}
 
-    pthread_mutex_lock(&g_state_mutex);
-    sched_worker_t *w = wt_get_slot_locked(slot_idx);
-    if (w && w->worker_id != worker_id) w = NULL;
-
-    /* Section 9: a DRAINING worker that leaves with nothing running is a
-     * graceful exit, not a failure -> remove it, rescue nothing. */
-    int running_here = 0;
+static void collect_running_owners_locked(int worker_id, char owners[][MAX_NAME],
+                                          int *nowners, int cap) {
+    *nowners = 0;
     for (uint64_t jid = 1; ; jid++) {
         sched_job_t *job = jq_find_locked(jid);
         if (!job) break;
-        if (job->state == JOB_RUNNING && job->worker_id == worker_id) running_here++;
-        /* A cancelled job whose kill was never confirmed: the worker is gone,
-         * so there is nothing left to release. */
-        if (job->state == JOB_CANCELLED && job->release_pending &&
-            job->worker_id == worker_id) {
-            job->release_pending = 0;
+        if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
+            add_unique_owner(owners, nowners, cap, job->username);
         }
     }
-    if (w && w->state == WORKER_DRAINING && running_here == 0) {
-        w->in_use = 0;
-        w->ready = 0;
-        pthread_cond_signal(&g_sched_cond);
-        pthread_mutex_unlock(&g_state_mutex);
-        log_line("SCHEDULER", "Worker %d drained and disconnected gracefully (DRAINING -> removed, nothing to rescue)",
-                 worker_id);
-        return;
-    }
+}
 
-    if (w) {
-        w->state = WORKER_DEAD;
-        w->free_cores = 0;
-        w->free_ram_mb = 0;
-        w->free_gpu = 0;
-        w->running_jobs = 0;
-    }
+/* Mark worker DEAD, rescue all RUNNING jobs on it, and collect unique owners.
+ * Caller MUST hold g_state_mutex. Caller must free(*out_rescued). */
+static void mark_worker_dead_locked(sched_worker_t *w, const char *reason,
+                                    rescued_job_t **out_rescued, int *out_nrescued,
+                                    char owners[][MAX_NAME], int *out_nowners, int owner_cap) {
+    w->state = WORKER_DEAD;
+    w->free_cores = 0;
+    w->free_ram_mb = 0;
+    w->free_gpu = 0;
+    w->running_jobs = 0;
 
-    /* Rescue any jobs that were RUNNING on this worker. */
-    for (uint64_t jid = 1; nrescued < 64; jid++) {
+    *out_rescued = NULL;
+    *out_nrescued = 0;
+    *out_nowners = 0;
+    int cap = 0;
+
+    for (uint64_t jid = 1; ; jid++) {
         sched_job_t *job = jq_find_locked(jid);
         if (!job) break;
-        if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
-            rescued[nrescued].job_id = job->job_id;
-            snprintf(rescued[nrescued].owner, sizeof rescued[nrescued].owner,
-                     "%s", job->username);
-            if (job->attempt < job->max_attempts) {
-                job->attempt++;
-                jq_requeue_locked(job->job_id);
-                rescued[nrescued].requeued = 1;
-            } else {
-                job->state = JOB_FAILED_PERMANENT;
-                snprintf(job->diagnosis, sizeof job->diagnosis,
-                         "Exceeded retry limit after worker %d disconnect", worker_id);
-                rescued[nrescued].requeued = 0;
-            }
-            nrescued++;
+        /* 5C: a cancelled job whose kill was never confirmed -- the worker is
+         * gone, so there is nothing left to release. */
+        if (job->state == JOB_CANCELLED && job->release_pending &&
+            job->worker_id == w->worker_id) {
+            job->release_pending = 0;
+        }
+        if (job->state != JOB_RUNNING || job->worker_id != w->worker_id) continue;
+
+        add_unique_owner(owners, out_nowners, owner_cap, job->username);
+
+        if (*out_nrescued >= cap) {
+            int ncap = cap ? cap * 2 : 16;
+            rescued_job_t *tmp = realloc(*out_rescued, (size_t)ncap * sizeof(rescued_job_t));
+            if (!tmp) continue;
+            *out_rescued = tmp;
+            cap = ncap;
+        }
+
+        rescued_job_t *r = &(*out_rescued)[(*out_nrescued)++];
+        r->job_id = job->job_id;
+        snprintf(r->owner, sizeof r->owner, "%s", job->username);
+        r->failed_attempt = job->attempt;
+
+        if (job->attempt < job->max_attempts) {
+            job->attempt++;
+            jq_requeue_locked(job->job_id);
+            r->requeued = 1;
+        } else {
+            job->state = JOB_FAILED_PERMANENT;
+            job->worker_id = -1;
+            snprintf(job->diagnosis, sizeof job->diagnosis,
+                     "Exceeded retry limit after worker %d %s", w->worker_id, reason);
+            r->requeued = 0;
         }
     }
+}
 
-    pthread_cond_signal(&g_sched_cond);
-    pthread_mutex_unlock(&g_state_mutex);
+static void emit_dead_worker_notifications(int worker_id, const char *reason,
+                                           rescued_job_t *rescued, int nrescued,
+                                           char owners[][MAX_NAME], int nowners) {
+    log_line("SCHEDULER", "Worker %d -> DEAD (%s)", worker_id, reason);
 
-    log_line("SCHEDULER", "Worker %d -> DEAD (disconnected)", worker_id);
+    char warn[128];
+    snprintf(warn, sizeof warn, "[Event] WARNING: Worker %d DEAD.\n", worker_id);
+    for (int i = 0; i < nowners; i++) {
+        ct_send_event(owners[i], warn);
+    }
 
     for (int i = 0; i < nrescued; i++) {
         if (rescued[i].requeued) {
@@ -411,21 +470,156 @@ static void handle_worker_disconnect(int slot_idx, int worker_id) {
                      (unsigned long long)rescued[i].job_id, worker_id);
             char ev[256];
             snprintf(ev, sizeof ev,
-                     "[Event] Job %llu lost on Worker %d and moved back to QUEUED.\n",
-                     (unsigned long long)rescued[i].job_id, worker_id);
+                     "[Event] Job %llu (attempt %d) moved back to QUEUED.\n",
+                     (unsigned long long)rescued[i].job_id, rescued[i].failed_attempt);
             ct_send_event(rescued[i].owner, ev);
         } else {
-            log_line("SCHEDULER", "Job %llu RUNNING -> FAILED_PERMANENT (Worker %d disconnected)",
-                     (unsigned long long)rescued[i].job_id, worker_id);
+            log_line("SCHEDULER", "Job %llu RUNNING -> LOST -> FAILED_PERMANENT (Worker %d %s)",
+                     (unsigned long long)rescued[i].job_id, worker_id, reason);
             char ev[256];
             snprintf(ev, sizeof ev,
-                     "[Event] Job %llu FAILED_PERMANENT (worker %d disconnected, retry limit exceeded).\n",
-                     (unsigned long long)rescued[i].job_id, worker_id);
+                     "[Event] Job %llu FAILED_PERMANENT (worker %d %s, retry limit exceeded).\n",
+                     (unsigned long long)rescued[i].job_id, worker_id, reason);
             ct_send_event(rescued[i].owner, ev);
             ct_finish_log_followers(rescued[i].job_id);
         }
     }
-    if (nrescued > 0) deps_resolve();   /* Section 8: FAILED_PERMANENT breaks dependents */
+    free(rescued);
+
+    /* Section 8: a job that just went FAILED_PERMANENT breaks everything
+     * waiting on it. Covers both a disconnect and a heartbeat timeout. */
+    if (nrescued > 0) deps_resolve();
+}
+
+void wt_check_heartbeats(void) {
+    typedef struct {
+        int slot_idx;
+        int worker_id;
+        int dead;
+        int misses;
+        char owners[64][MAX_NAME];
+        int nowners;
+        rescued_job_t *rescued;
+        int nrescued;
+    } hb_event_t;
+
+    hb_event_t events[MAX_WORKERS];
+    int nev = 0;
+    int any_state_change = 0;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    pthread_mutex_lock(&g_state_mutex);
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        sched_worker_t *w = &g_workers[i];
+        if (!w->in_use || !w->ready || w->state == WORKER_DEAD) continue;
+
+        double elapsed = (double)(now.tv_sec - w->last_heartbeat.tv_sec)
+                       + (double)(now.tv_nsec - w->last_heartbeat.tv_nsec) / 1e9;
+        int target_misses = 0;
+        if (elapsed >= HB_FIRST_MISS_SEC) {
+            target_misses = 1 + (int)((elapsed - HB_FIRST_MISS_SEC) / HB_INTERVAL_SEC);
+        }
+        if (target_misses <= w->missed_heartbeats) continue;
+
+        w->missed_heartbeats = target_misses;
+
+        if (target_misses >= HB_DEAD_MISSES) {
+            hb_event_t *ev = &events[nev++];
+            memset(ev, 0, sizeof *ev);
+            ev->slot_idx = i;
+            ev->worker_id = w->worker_id;
+            ev->dead = 1;
+            ev->misses = target_misses;
+            mark_worker_dead_locked(w, "3 missed heartbeats",
+                                    &ev->rescued, &ev->nrescued,
+                                    ev->owners, &ev->nowners, 64);
+            any_state_change = 1;
+        } else if (w->state == WORKER_ALIVE) {
+            w->state = WORKER_SUSPECTED;
+            hb_event_t *ev = &events[nev++];
+            memset(ev, 0, sizeof *ev);
+            ev->slot_idx = i;
+            ev->worker_id = w->worker_id;
+            ev->dead = 0;
+            ev->misses = target_misses;
+            collect_running_owners_locked(w->worker_id, ev->owners, &ev->nowners, 64);
+            any_state_change = 1;
+        }
+    }
+    if (any_state_change) {
+        pthread_cond_signal(&g_sched_cond);
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+
+    for (int i = 0; i < nev; i++) {
+        hb_event_t *ev = &events[i];
+        if (!ev->dead) {
+            log_line("SCHEDULER", "Worker %d -> SUSPECTED (missed heartbeat)", ev->worker_id);
+            char msg[160];
+            snprintf(msg, sizeof msg,
+                     "[Event] WARNING: Worker %d SUSPECTED (missed heartbeat).\n",
+                     ev->worker_id);
+            for (int j = 0; j < ev->nowners; j++) {
+                ct_send_event(ev->owners[j], msg);
+            }
+        } else {
+            sched_worker_t *w = &g_workers[ev->slot_idx];
+            pthread_mutex_lock(&w->send_mutex);
+            if (w->in_use && w->worker_id == ev->worker_id && w->fd >= 0) {
+                shutdown(w->fd, SHUT_RDWR);
+            }
+            pthread_mutex_unlock(&w->send_mutex);
+
+            emit_dead_worker_notifications(ev->worker_id, "3 missed heartbeats",
+                                           ev->rescued, ev->nrescued,
+                                           ev->owners, ev->nowners);
+        }
+    }
+}
+
+static void handle_worker_disconnect(int slot_idx, int worker_id) {
+    rescued_job_t *rescued = NULL;
+    int nrescued = 0;
+    char owners[64][MAX_NAME];
+    int nowners = 0;
+    int transition = 0;
+
+    pthread_mutex_lock(&g_state_mutex);
+    sched_worker_t *w = wt_get_slot_locked(slot_idx);
+    if (w && w->worker_id == worker_id && w->state == WORKER_DRAINING) {
+        /* Section 9: a DRAINING worker that leaves with nothing running is a
+         * graceful exit, not a failure -> remove it, rescue nothing. */
+        int running_here = 0;
+        for (uint64_t jid = 1; ; jid++) {
+            sched_job_t *job = jq_find_locked(jid);
+            if (!job) break;
+            if (job->state == JOB_RUNNING && job->worker_id == worker_id) running_here++;
+        }
+        if (running_here == 0) {
+            w->in_use = 0;
+            w->ready = 0;
+            pthread_cond_signal(&g_sched_cond);
+            pthread_mutex_unlock(&g_state_mutex);
+            log_line("SCHEDULER", "Worker %d drained and disconnected gracefully (DRAINING -> removed, nothing to rescue)",
+                     worker_id);
+            return;
+        }
+    }
+    if (w && w->worker_id == worker_id && w->state != WORKER_DEAD) {
+        mark_worker_dead_locked(w, "disconnected",
+                                &rescued, &nrescued,
+                                owners, &nowners, 64);
+        pthread_cond_signal(&g_sched_cond);
+        transition = 1;
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+
+    if (transition) {
+        emit_dead_worker_notifications(worker_id, "disconnected",
+                                       rescued, nrescued, owners, nowners);
+    }
 }
 
 void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
@@ -516,20 +710,53 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
                 break;
             }
             case MSG_HEARTBEAT: {
-                pthread_mutex_lock(&g_state_mutex);
-                int idx = wt_find_slot_by_id_locked(worker_id);
-                if (idx >= 0) {
-                    clock_gettime(CLOCK_MONOTONIC, &g_workers[idx].last_heartbeat);
-                    g_workers[idx].missed_heartbeats = 0;
-                    if (payload && len > 0) {
-                        char *hb = strndup((const char *)payload, len);
-                        if (hb) {
-                            g_workers[idx].cpu_load = strtod(hb, NULL);
-                            free(hb);
+                double parsed_load = -1.0;
+                if (payload && len > 0) {
+                    char *hb = strndup((const char *)payload, len);
+                    if (hb) {
+                        char *endp = NULL;
+                        double v = strtod(hb, &endp);
+                        if (endp != hb) {
+                            if (v < 0.0) v = 0.0;
+                            if (v > 100.0) v = 100.0;
+                            parsed_load = v;
                         }
+                        free(hb);
+                    }
+                }
+
+                int recovered = 0;
+                char owners[64][MAX_NAME];
+                int nowners = 0;
+
+                pthread_mutex_lock(&g_state_mutex);
+                sched_worker_t *wk = wt_get_slot_locked(slot_idx);
+                if (wk && wk->worker_id == worker_id && wk->state != WORKER_DEAD) {
+                    clock_gettime(CLOCK_MONOTONIC, &wk->last_heartbeat);
+                    wk->missed_heartbeats = 0;
+                    if (parsed_load >= 0.0) {
+                        wk->cpu_load = parsed_load;
+                    }
+                    if (wk->state == WORKER_SUSPECTED) {
+                        wk->state = WORKER_ALIVE;
+                        recovered = 1;
+                        collect_running_owners_locked(worker_id, owners, &nowners, 64);
+                    }
+                    if (recovered || jq_queued_count_locked() > 0) {
+                        pthread_cond_signal(&g_sched_cond);
                     }
                 }
                 pthread_mutex_unlock(&g_state_mutex);
+
+                if (recovered) {
+                    log_line("SCHEDULER", "Worker %d SUSPECTED -> ALIVE (heartbeat received)",
+                             worker_id);
+                    char ev[128];
+                    snprintf(ev, sizeof ev, "[Event] Worker %d recovered (ALIVE).\n", worker_id);
+                    for (int i = 0; i < nowners; i++) {
+                        ct_send_event(owners[i], ev);
+                    }
+                }
                 break;
             }
             default:

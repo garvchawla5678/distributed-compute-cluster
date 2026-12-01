@@ -327,8 +327,7 @@ static int send_to_slot_held(int slot, int client_id, uint32_t type,
 
 /* Section 6.  Payload "<job_id> <mode>\n": 0 = print what exists, 1 = follow (-f),
  * 2 = stop following (client pressed Ctrl+C). */
-static void handle_logs_request(int slot, int client_id, const char *username,
-                                const char *payload, uint32_t len) {
+static void handle_logs_request(int slot, int client_id, const char *username, const char *payload, uint32_t len) {
     char *buf = strndup(payload ? payload : "", len);
     if (!buf) return;
     unsigned long long jid = 0;
@@ -352,12 +351,6 @@ static void handle_logs_request(int slot, int client_id, const char *username,
     }
     int follow = (mode == 1);
 
-    /* Take the snapshot and (for -f) register as a follower under ONE hold of
-     * g_state_mutex. ct_append_and_forward() appends+collects followers under
-     * the same mutex, so every byte is either in this snapshot or forwarded
-     * live afterwards -- never lost, never duplicated. We then grab this
-     * client's send_mutex BEFORE releasing g_state_mutex so a live chunk can't
-     * overtake the snapshot on the wire. */
     pthread_mutex_lock(&g_state_mutex);
     sched_job_t *job = jq_find_locked((uint64_t)jid);
     if (!job) {
@@ -419,8 +412,7 @@ static void handle_logs_request(int slot, int client_id, const char *username,
  *                       worker SIGKILLs + waitpid()s, then replies with
  *                       MSG_JOB_RESULT and only then are cores/RAM freed.
  *   final states     -> error, nothing to cancel. */
-static void handle_cancel_request(int slot, int client_id, const char *username,
-                                  const char *payload, uint32_t len) {
+static void handle_cancel_request(int slot, int client_id, const char *username, const char *payload, uint32_t len) {
     char *buf = strndup(payload ? payload : "", len);
     unsigned long long jid = buf ? strtoull(buf, NULL, 10) : 0;
     free(buf);

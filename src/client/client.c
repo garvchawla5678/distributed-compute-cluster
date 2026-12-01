@@ -152,7 +152,6 @@ static void prompt(void) {
     g_at_prompt = 1;
 }
 
-// Strict positive job id: "12" ok, "12x" / "-3" / "" rejected.
 static int parse_job_id(const char *s) {
     if (!s || !*s) return -1;
     char *end = NULL;
@@ -210,8 +209,7 @@ static void render_status(const char *p, uint32_t len) {
             if (*ln) printf("  - %s\n", ln);
         }
     }
-    if (id > 0) printf("[Job %d] Assigned to: %s%s\n", id,
-                       strcmp(worker, "None") ? "Worker " : "", worker);
+    if (id > 0) printf("[Job %d] Assigned to: %s%s\n", id, strcmp(worker, "None") ? "Worker " : "", worker);
     free(buf);
 }
 
@@ -298,7 +296,7 @@ static void render_logs_end(const char *p, uint32_t len) {
         if (g_logs_bytes == 0) printf("(Job %d has no output yet)\n", jid);
         g_logs_job = -1;
     } else {
-        return;   // stale END for something we stopped watching; keep quiet
+        return;   
     }
     g_logs_bytes = 0;
     g_logs_last_nl = 1;
