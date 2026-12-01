@@ -17,7 +17,7 @@
 #include "log.h"
 
 int tcp_listen(uint16_t port, int backlog) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);// create a TCP socket
     if (fd < 0) return -1;
 
     int yes = 1;
@@ -61,7 +61,7 @@ int tcp_connect(const char *host, uint16_t port) {
     return fd;
 }
 
-int udp_socket(uint16_t port, int enable_broadcast) {
+int udp_socket(uint16_t port, int enable_broadcast) { //gives fd of a UDP socket bound to the given port, optionally enabling broadcast
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return -1;
 

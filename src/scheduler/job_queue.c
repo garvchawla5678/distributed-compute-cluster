@@ -222,6 +222,70 @@ void jq_remove_queued_id_locked(uint64_t job_id) {
     }
 }
 
+int jq_user_running_cores_locked(const char *username) {
+    if (!username || !*username) return 0;
+    int cores = 0;
+    for (size_t i = 0; i < g_jq.job_count; i++) {
+        const sched_job_t *j = g_jq.jobs[i];
+        if (j && j->state == JOB_RUNNING && strcmp(j->username, username) == 0) {
+            cores += j->cores;
+        }
+    }
+    return cores;
+}
+
+static int check_rival_at(size_t k, const char *skip_user, int cluster_cores,
+                          char seen[][MAX_NAME], int *nseen, int seen_cap,
+                          uint64_t *out_rival_id, char *out_rival_user, size_t rsz) {
+    const sched_job_t *other = jq_find_locked(g_jq.queued_ids[k]);
+    if (!other || other->state != JOB_QUEUED) return 0;
+    if (strcmp(other->username, skip_user) == 0) return 0;
+
+    for (int s = 0; s < *nseen; s++) {
+        if (strcmp(seen[s], other->username) == 0) return 0;
+    }
+
+    int ocores = jq_user_running_cores_locked(other->username);
+    if (ocores * 2 <= cluster_cores) {
+        if (out_rival_id) *out_rival_id = other->job_id;
+        if (out_rival_user && rsz > 0) snprintf(out_rival_user, rsz, "%s", other->username);
+        return 1;
+    }
+
+    if (*nseen < seen_cap) {
+        snprintf(seen[(*nseen)++], MAX_NAME, "%s", other->username);
+    }
+    return 0;
+}
+
+int jq_quota_should_skip_locked(size_t idx, int cluster_cores,
+                                uint64_t *out_rival_id,
+                                char *out_rival_user, size_t rsz) {
+    if (cluster_cores <= 0 || idx >= g_jq.queued_count) return 0;
+    const sched_job_t *job = jq_find_locked(g_jq.queued_ids[idx]);
+    if (!job || job->state != JOB_QUEUED) return 0;
+
+    int ucores = jq_user_running_cores_locked(job->username);
+    if (ucores * 2 <= cluster_cores) return 0; /* <= 50% is within quota */
+
+    char seen[32][MAX_NAME];
+    int nseen = 0;
+
+    for (size_t k = idx + 1; k < g_jq.queued_count; k++) {
+        if (check_rival_at(k, job->username, cluster_cores,
+                           seen, &nseen, 32, out_rival_id, out_rival_user, rsz)) {
+            return 1;
+        }
+    }
+    for (size_t k = 0; k < idx; k++) {
+        if (check_rival_at(k, job->username, cluster_cores,
+                           seen, &nseen, 32, out_rival_id, out_rival_user, rsz)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int jq_state_is_terminal(job_state_t s) {
     return s == JOB_COMPLETED || s == JOB_FAILED ||
            s == JOB_CANCELLED || s == JOB_FAILED_PERMANENT;

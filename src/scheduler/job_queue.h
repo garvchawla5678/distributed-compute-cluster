@@ -73,6 +73,14 @@ void jq_remove_queued_at_locked(size_t idx);
 /* Remove job_id from the QUEUED list if present (5C cancel). Caller MUST hold g_state_mutex. */
 void jq_remove_queued_id_locked(uint64_t job_id);
 
+/* Sum of cores held by `username`'s currently RUNNING jobs (Section 11).
+ * Caller MUST hold g_state_mutex. */
+int jq_user_running_cores_locked(const char *username);
+
+int jq_quota_should_skip_locked(size_t idx, int cluster_cores,
+                                uint64_t *out_rival_id,
+                                char *out_rival_user, size_t rsz);
+
 /* Append output bytes to a job's rolling 64 KiB log buffer (locks g_state_mutex). */
 void jq_append_log(uint64_t job_id, const char *data, size_t len);
 

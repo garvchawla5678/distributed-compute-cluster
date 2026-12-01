@@ -214,8 +214,57 @@ typedef struct {
     char reason[128];
 } dispatch_plan_t;
 
+typedef struct {
+    uint64_t skipped_id;
+    uint64_t rival_id;
+} quota_skip_pair_t;
+
+typedef struct {
+    quota_skip_pair_t *items;
+    size_t count;
+    size_t cap;
+} quota_skip_log_t;
+
+static void prune_quota_skips_locked(quota_skip_log_t *ql, int cluster_cores) {
+    size_t w = 0;
+    for (size_t i = 0; i < ql->count; i++) {
+        const sched_job_t *sj = jq_find_locked(ql->items[i].skipped_id);
+        const sched_job_t *rj = jq_find_locked(ql->items[i].rival_id);
+        if (!sj || sj->state != JOB_QUEUED) continue;
+        if (!rj || rj->state != JOB_QUEUED) continue;
+        if (cluster_cores <= 0 ||
+            jq_user_running_cores_locked(sj->username) * 2 <= cluster_cores) {
+            continue;
+        }
+        ql->items[w++] = ql->items[i];
+    }
+    ql->count = w;
+}
+
+static int record_quota_skip_locked(quota_skip_log_t *ql,
+                                    uint64_t skipped_id, uint64_t rival_id) {
+    for (size_t i = 0; i < ql->count; i++) {
+        if (ql->items[i].skipped_id == skipped_id &&
+            ql->items[i].rival_id == rival_id) {
+            return 0; /* already logged */
+        }
+    }
+    if (ql->count >= ql->cap) {
+        size_t ncap = ql->cap ? ql->cap * 2 : 32;
+        quota_skip_pair_t *tmp = realloc(ql->items, ncap * sizeof *tmp);
+        if (!tmp) return 1; /* still allow logging if OOM */
+        ql->items = tmp;
+        ql->cap = ncap;
+    }
+    ql->items[ql->count].skipped_id = skipped_id;
+    ql->items[ql->count].rival_id = rival_id;
+    ql->count++;
+    return 1;
+}
+
 static void *scheduler_loop_thread(void *arg) {
     (void)arg;
+    quota_skip_log_t qlog = { NULL, 0, 0 };
 
     pthread_mutex_lock(&g_state_mutex);
     while (g_running) {
@@ -224,6 +273,8 @@ static void *scheduler_loop_thread(void *arg) {
 
         /* Step 1: Order QUEUED jobs according to scheduling algorithm. */
         jq_sort_queued_locked(g_sched_algo, now);
+        int cluster_cores = wt_total_live_cores_locked();
+        prune_quota_skips_locked(&qlog, cluster_cores);
 
         size_t idx = 0;
         while (idx < jq_queued_count_locked()) {
@@ -234,12 +285,24 @@ static void *scheduler_loop_thread(void *arg) {
                 continue;
             }
 
-            /* Step 2 & 3: Match & choose qualifying ALIVE worker. */
+            uint64_t rival_id = 0;
+            char rival_user[MAX_NAME] = "";
+            if (jq_quota_should_skip_locked(idx, cluster_cores, &rival_id,
+                                            rival_user, sizeof rival_user)) {
+                if (record_quota_skip_locked(&qlog, job->job_id, rival_id)) {
+                    log_line("SCHEDULER",
+                             "Skipping Job %llu (user %s, quota exceeded) in favor of Job %llu (user %s)",
+                             (unsigned long long)job->job_id, job->username,
+                             (unsigned long long)rival_id, rival_user);
+                }
+                idx++;
+                continue;
+            }
+
             char reason[128];
             int wslot = wt_find_best_worker_locked(job->cores, job->ram_mb,
                                                    job->gpu, reason, sizeof reason);
             if (wslot < 0) {
-                /* Step 4: No match. */
                 if (g_sched_algo == OSN_SCHED_FIFO) {
                     break; /* Oldest job blocks everything behind it under FIFO. */
                 }
@@ -315,6 +378,8 @@ static void *scheduler_loop_thread(void *arg) {
                     ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
 
                     pthread_mutex_lock(&g_state_mutex);
+                    cluster_cores = wt_total_live_cores_locked();
+                    prune_quota_skips_locked(&qlog, cluster_cores);
                     idx = 0;
                     continue;
                 }
@@ -365,10 +430,6 @@ static void *scheduler_loop_thread(void *arg) {
             free(bin);
 
             if (send_rc == 0) {
-                /* 5C race: a `cancel` that ran while we were unlocked may have sent
-                 * MSG_KILL_JOB *before* this ASSIGN reached the worker (the worker
-                 * ignores a kill for a job it doesn't have yet). Re-send it now
-                 * that the ASSIGN is definitely ahead of it on the socket. */
                 int rekill = 0;
                 pthread_mutex_lock(&g_state_mutex);
                 sched_job_t *jc = jq_find_locked(plan.job_id);
@@ -411,6 +472,8 @@ static void *scheduler_loop_thread(void *arg) {
             }
 
             pthread_mutex_lock(&g_state_mutex);
+            cluster_cores = wt_total_live_cores_locked();
+            prune_quota_skips_locked(&qlog, cluster_cores);
             idx = 0; /* Re-scan from top after unlocking. */
         }
 
@@ -418,7 +481,7 @@ static void *scheduler_loop_thread(void *arg) {
 
         struct timespec wake;
 #ifdef __APPLE__
-        clock_gettime(CLOCK_REALTIME, &wake);    /* macOS condvars always use the real-time clock */
+        clock_gettime(CLOCK_REALTIME, &wake);   
 #else
         clock_gettime(CLOCK_MONOTONIC, &wake);
 #endif
@@ -426,6 +489,7 @@ static void *scheduler_loop_thread(void *arg) {
         pthread_cond_timedwait(&g_sched_cond, &g_state_mutex, &wake);
     }
     pthread_mutex_unlock(&g_state_mutex);
+    free(qlog.items);
     return NULL;
 }
 

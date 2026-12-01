@@ -42,6 +42,10 @@ int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
 /* Reserve/release resources on worker slot. Caller MUST hold g_state_mutex. */
 sched_worker_t *wt_get_slot_locked(int slot_idx);
 
+/* Sum of total_cores across all non-DEAD, ready workers (Section 11 quota base).
+ * Caller MUST hold g_state_mutex. */
+int wt_total_live_cores_locked(void);
+
 /* Send MSG_ASSIGN_JOB (and MSG_BINARY_CHUNK if bin != NULL) safely using slot's send_mutex.
  * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 on failure. */
 int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,

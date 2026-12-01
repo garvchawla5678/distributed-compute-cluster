@@ -40,6 +40,17 @@ sched_worker_t *wt_get_slot_locked(int slot_idx) {
     return &g_workers[slot_idx];
 }
 
+int wt_total_live_cores_locked(void) {
+    int total = 0;
+    for (int i = 0; i < MAX_WORKERS; i++) {
+        sched_worker_t *w = &g_workers[i];
+        if (w->in_use && w->ready && w->state != WORKER_DEAD) {
+            total += w->total_cores;
+        }
+    }
+    return total;
+}
+
 static int wt_alloc_slot_locked(void) {
     int dead_slot = -1;
     for (int i = 0; i < MAX_WORKERS; i++) {
