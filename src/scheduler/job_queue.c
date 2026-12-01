@@ -64,10 +64,10 @@ static int push_queued_id_locked(uint64_t job_id) {
     return 0;
 }
 
-submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
-                          int gpu, int transfer, const char *username,
-                          const char *src_path, const char *cmd,
-                          uint64_t *out_job_id) {
+submit_result_t jq_submit_ex(int cores, uint64_t ram_mb, int time_sec, int prio,
+                             int gpu, int transfer, int preemptible,
+                             const char *username, const char *src_path,
+                             const char *cmd, uint64_t *out_job_id) {
     sched_job_t *job = calloc(1, sizeof(sched_job_t));
     if (!job) return SUBMIT_QUEUE_FULL;
 
@@ -82,6 +82,14 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
     job->last_logged_eff_prio = prio;
     job->gpu = gpu;
     job->transfer = transfer;
+    job->preemptible = preemptible ? 1 : 0;
+    if (transfer && src_path && *src_path) {
+        if (hash_file_hex(src_path, job->binary_hash, NULL) != 0) {
+            free(job);
+            return SUBMIT_BAD_REQUEST;
+        }
+        job->has_hash = 1;
+    }
     snprintf(job->username, sizeof job->username, "%s", username ? username : "unknown");
     if (src_path) snprintf(job->src_path, sizeof job->src_path, "%s", src_path);
     snprintf(job->cmd, sizeof job->cmd, "%s", cmd ? cmd : "");
@@ -128,6 +136,14 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
     pthread_mutex_unlock(&g_state_mutex);
 
     return SUBMIT_OK;
+}
+
+submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
+                          int gpu, int transfer, const char *username,
+                          const char *src_path, const char *cmd,
+                          uint64_t *out_job_id) {
+    return jq_submit_ex(cores, ram_mb, time_sec, prio, gpu, transfer, 0,
+                        username, src_path, cmd, out_job_id);
 }
 
 int jq_requeue_locked(uint64_t job_id) {
@@ -332,6 +348,39 @@ void jq_append_log_locked(uint64_t job_id, const char *data, size_t len) {
 
     memcpy(job->log_buf + job->log_len, data, len);
     job->log_len += len;
+}
+
+int jq_release_preemption_hold_locked(uint64_t p1_job_id) {
+    if (p1_job_id == 0) return 0;
+    int released = 0;
+    sched_job_t *p1 = jq_find_locked(p1_job_id);
+    if (p1) p1->preempt_target_worker = 0;
+    for (size_t i = 0; i < g_jq.job_count; i++) {
+        sched_job_t *j = g_jq.jobs[i];
+        if (!j) continue;
+        if (j->preempt_hold_for == p1_job_id) {
+            j->preempt_hold_for = 0;
+            if (j->state == JOB_QUEUED) released++;
+        }
+    }
+    return released;
+}
+
+int jq_release_preemption_hold(uint64_t p1_job_id) {
+    pthread_mutex_lock(&g_state_mutex);
+    int released = jq_release_preemption_hold_locked(p1_job_id);
+    if (released > 0) pthread_cond_signal(&g_sched_cond);
+    pthread_mutex_unlock(&g_state_mutex);
+    return released;
+}
+
+size_t jq_total_count_locked(void) {
+    return g_jq.job_count;
+}
+
+sched_job_t *jq_at_locked(size_t i) {
+    if (i >= g_jq.job_count) return NULL;
+    return g_jq.jobs[i];
 }
 
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,

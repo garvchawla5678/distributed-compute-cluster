@@ -5,6 +5,7 @@
 #include "../common/log.h"
 #include "../common/net.h"
 #include "../common/protocol.h"
+#include "../common/hash.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -205,7 +206,10 @@ typedef struct {
     int eff_prio;
     int gpu;
     int transfer;
+    int wire_transfer;
     int attempt;
+    int has_hash;
+    char binary_hash[HASH_HEX_LEN + 1];
     char username[MAX_NAME];
     char src_path[PATH_MAX];
     char cmd[MAX_CMD];
@@ -271,7 +275,7 @@ static void *scheduler_loop_thread(void *arg) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
 
-        /* Step 1: Order QUEUED jobs according to scheduling algorithm. */
+        /*  Order QUEUED jobs according to scheduling algorithm. */
         jq_sort_queued_locked(g_sched_algo, now);
         int cluster_cores = wt_total_live_cores_locked();
         prune_quota_skips_locked(&qlog, cluster_cores);
@@ -285,10 +289,24 @@ static void *scheduler_loop_thread(void *arg) {
                 continue;
             }
 
+            /* Order of Scheduling Decisions step 1: Preempted-job hold (Section 10). */
+            if (job->preempt_hold_for != 0) {
+                const sched_job_t *holder = jq_find_locked(job->preempt_hold_for);
+                if (holder && holder->state == JOB_QUEUED) {
+                    idx++;
+                    continue;
+                }
+                job->preempt_hold_for = 0;
+            }
+
+            /* Order of Scheduling Decisions step 2: Fair-share user quota (Section 11). */
             uint64_t rival_id = 0;
             char rival_user[MAX_NAME] = "";
             if (jq_quota_should_skip_locked(idx, cluster_cores, &rival_id,
                                             rival_user, sizeof rival_user)) {
+                if (job->preempt_target_worker != 0) {
+                    jq_release_preemption_hold_locked(job->job_id);
+                }
                 if (record_quota_skip_locked(&qlog, job->job_id, rival_id)) {
                     log_line("SCHEDULER",
                              "Skipping Job %llu (user %s, quota exceeded) in favor of Job %llu (user %s)",
@@ -299,10 +317,60 @@ static void *scheduler_loop_thread(void *arg) {
                 continue;
             }
 
+            /* Order of Scheduling Decisions steps 3-4: Match & choose ALIVE worker. */
             char reason[128];
             int wslot = wt_find_best_worker_locked(job->cores, job->ram_mb,
-                                                   job->gpu, reason, sizeof reason);
+                                                   job->gpu, job->job_id,
+                                                   job->has_hash ? job->binary_hash : NULL,
+                                                   reason, sizeof reason);
             if (wslot < 0) {
+                /* Order of Scheduling Decisions step 5(a): Priority-1 job tries preemption. */
+                if (job->prio == 1) {
+                    uint64_t victim_ids[MAX_WORKERS];
+                    int victim_prios[MAX_WORKERS];
+                    int nvictims = 0;
+                    int target_wid = -1;
+                    uint64_t p1_jid = job->job_id;
+                    if (wt_prepare_preemption_locked(p1_jid, job->cores, job->ram_mb,
+                                                     job->gpu, job->preemptible,
+                                                     &target_wid, victim_ids,
+                                                     victim_prios, &nvictims,
+                                                     MAX_WORKERS)) {
+                        pthread_mutex_unlock(&g_state_mutex);
+
+                        int failed_kills = 0;
+                        for (int m = 0; m < nvictims; m++) {
+                            log_line("SCHEDULER",
+                                     "Preempting Job %llu (prio %d) on Worker %d for Priority-1 Job %llu",
+                                     (unsigned long long)victim_ids[m], victim_prios[m],
+                                     target_wid, (unsigned long long)p1_jid);
+                            if (wt_send_preempt(target_wid, victim_ids[m]) != 0) {
+                                pthread_mutex_lock(&g_state_mutex);
+                                sched_job_t *vj = jq_find_locked(victim_ids[m]);
+                                if (vj && vj->state == JOB_RUNNING &&
+                                    vj->preempt_hold_for == p1_jid) {
+                                    vj->preempt_pending = 0;
+                                    vj->preempt_hold_for = 0;
+                                }
+                                pthread_mutex_unlock(&g_state_mutex);
+                                failed_kills++;
+                            }
+                        }
+                        if (failed_kills == nvictims) {
+                            jq_release_preemption_hold(p1_jid);
+                        }
+
+                        pthread_mutex_lock(&g_state_mutex);
+                        cluster_cores = wt_total_live_cores_locked();
+                        prune_quota_skips_locked(&qlog, cluster_cores);
+                        if (g_sched_algo == OSN_SCHED_FIFO) {
+                            break;
+                        }
+                        idx++;
+                        continue;
+                    }
+                }
+
                 if (g_sched_algo == OSN_SCHED_FIFO) {
                     break; /* Oldest job blocks everything behind it under FIFO. */
                 }
@@ -314,6 +382,16 @@ static void *scheduler_loop_thread(void *arg) {
             if (!w) {
                 idx++;
                 continue;
+            }
+
+            /* Determine whether we need a full binary transfer (1), cache hit (2), or none (0). */
+            int wire_transfer = 0;
+            if (job->transfer) {
+                if (job->has_hash && wt_worker_has_hash_locked(wslot, job->binary_hash)) {
+                    wire_transfer = 2;
+                } else {
+                    wire_transfer = 1;
+                }
             }
 
             /* Atomically reserve worker resources and transition job to RUNNING. */
@@ -336,7 +414,12 @@ static void *scheduler_loop_thread(void *arg) {
             plan.eff_prio = jq_effective_prio(job, now);
             plan.gpu = job->gpu;
             plan.transfer = job->transfer;
+            plan.wire_transfer = wire_transfer;
             plan.attempt = job->attempt;
+            plan.has_hash = job->has_hash;
+            if (job->has_hash) {
+                memcpy(plan.binary_hash, job->binary_hash, sizeof plan.binary_hash);
+            }
             snprintf(plan.username, sizeof plan.username, "%s", job->username);
             snprintf(plan.src_path, sizeof plan.src_path, "%s", job->src_path);
             snprintf(plan.cmd, sizeof plan.cmd, "%s", job->cmd);
@@ -349,7 +432,7 @@ static void *scheduler_loop_thread(void *arg) {
 
             unsigned char *bin = NULL;
             size_t bin_len = 0;
-            if (plan.transfer) {
+            if (plan.wire_transfer == 1) {
                 if (read_binary_file(plan.src_path, &bin, &bin_len) != 0) {
                     pthread_mutex_lock(&g_state_mutex);
                     sched_job_t *j2 = jq_find_locked(plan.job_id);
@@ -365,6 +448,9 @@ static void *scheduler_loop_thread(void *arg) {
                         j2->worker_id = -1;
                         snprintf(j2->diagnosis, sizeof j2->diagnosis,
                                  "Scheduler could not read binary '%.180s'", plan.src_path);
+                    }
+                    if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
+                        pthread_cond_signal(&g_sched_cond);
                     }
                     pthread_mutex_unlock(&g_state_mutex);
 
@@ -382,6 +468,9 @@ static void *scheduler_loop_thread(void *arg) {
                     prune_quota_skips_locked(&qlog, cluster_cores);
                     idx = 0;
                     continue;
+                }
+                if (hash_bytes_hex(bin, bin_len, plan.binary_hash) == 0) {
+                    plan.has_hash = 1;
                 }
             }
 
@@ -409,8 +498,22 @@ static void *scheduler_loop_thread(void *arg) {
             }
             ct_send_event(plan.username, run_ev);
 
-            char assign[MAX_CMD + 128];
-            int an = snprintf(assign, sizeof assign,
+            char assign[MAX_CMD + 256];
+            int an;
+            if (plan.wire_transfer > 0 && plan.has_hash) {
+                an = snprintf(assign, sizeof assign,
+                              "%llu %d %llu %d %d %d %d %s\n%s\n",
+                              (unsigned long long)plan.job_id,
+                              plan.cores,
+                              (unsigned long long)plan.ram_mb,
+                              plan.time_sec,
+                              plan.prio,
+                              plan.gpu,
+                              plan.wire_transfer,
+                              plan.binary_hash,
+                              plan.cmd);
+            } else {
+                an = snprintf(assign, sizeof assign,
                               "%llu %d %llu %d %d %d %d\n%s\n",
                               (unsigned long long)plan.job_id,
                               plan.cores,
@@ -418,8 +521,9 @@ static void *scheduler_loop_thread(void *arg) {
                               plan.time_sec,
                               plan.prio,
                               plan.gpu,
-                              plan.transfer,
+                              plan.wire_transfer,
                               plan.cmd);
+            }
 
             int send_rc = -1;
             if (an > 0 && (size_t)an < sizeof assign) {
@@ -433,11 +537,36 @@ static void *scheduler_loop_thread(void *arg) {
                 int rekill = 0;
                 pthread_mutex_lock(&g_state_mutex);
                 sched_job_t *jc = jq_find_locked(plan.job_id);
+                if (jc && plan.has_hash) {
+                    memcpy(jc->binary_hash, plan.binary_hash, sizeof jc->binary_hash);
+                    jc->has_hash = 1;
+                }
+                if (plan.wire_transfer == 1 && plan.has_hash) {
+                    sched_worker_t *wk = wt_get_slot_locked(plan.worker_slot);
+                    if (wk && wk->worker_id == plan.worker_id && wk->state != WORKER_DEAD) {
+                        wt_worker_add_hash_locked(plan.worker_slot, plan.binary_hash);
+                    }
+                }
+                if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
+                    pthread_cond_signal(&g_sched_cond);
+                }
                 if (jc && jc->state == JOB_CANCELLED && jc->release_pending &&
                     jc->worker_id == plan.worker_id) {
                     rekill = 1;
                 }
                 pthread_mutex_unlock(&g_state_mutex);
+
+                if (plan.wire_transfer == 1 && plan.has_hash) {
+                    log_line("SCHEDULER",
+                             "Job %llu: sent %s (%zu bytes, sha256 %.8s...) -> Worker %d",
+                             (unsigned long long)plan.job_id, plan.src_path, bin_len,
+                             plan.binary_hash, plan.worker_id);
+                } else if (plan.wire_transfer == 2 && plan.has_hash) {
+                    log_line("SCHEDULER",
+                             "Job %llu: %s already cached (sha256 %.8s...) on Worker %d, not sending",
+                             (unsigned long long)plan.job_id, plan.src_path,
+                             plan.binary_hash, plan.worker_id);
+                }
                 if (rekill) wt_send_kill(plan.worker_id, plan.job_id);
             }
 
@@ -459,6 +588,9 @@ static void *scheduler_loop_thread(void *arg) {
                 if (j2 && j2->state == JOB_CANCELLED && j2->release_pending &&
                     j2->worker_id == plan.worker_id) {
                     j2->release_pending = 0;
+                }
+                if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
+                    pthread_cond_signal(&g_sched_cond);
                 }
                 pthread_mutex_unlock(&g_state_mutex);
 

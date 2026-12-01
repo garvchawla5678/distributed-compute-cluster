@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <time.h>
 #include "../common/protocol.h"
+#include "../common/hash.h"
 
 #define JOB_LOG_BUF_CAP (64 * 1024)
 #define JOB_MAX_ATTEMPTS 3
@@ -21,6 +22,12 @@ typedef struct {
     int last_logged_eff_prio;
     int gpu;
     int transfer;
+    int has_hash;
+    char binary_hash[HASH_HEX_LEN + 1];
+    int preemptible;             /* 1 if submitted with preempt=1 (Section 10) */
+    int preempt_pending;         /* 1 while kill PREEMPT sent, waiting for result */
+    uint64_t preempt_hold_for;   /* non-zero: hold until this Priority-1 job starts */
+    int preempt_target_worker;   /* on P1 job: worker_id with pending preemptions */
     char username[MAX_NAME];
     char src_path[PATH_MAX];
     char cmd[MAX_CMD];
@@ -51,6 +58,11 @@ submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
                           int gpu, int transfer, const char *username,
                           const char *src_path, const char *cmd,
                           uint64_t *out_job_id);
+
+submit_result_t jq_submit_ex(int cores, uint64_t ram_mb, int time_sec, int prio,
+                             int gpu, int transfer, int preemptible,
+                             const char *username, const char *src_path,
+                             const char *cmd, uint64_t *out_job_id);
 
 /* Re-queue an existing job internally (never dropped even if queue is full).
  * Caller MUST hold g_state_mutex. */
@@ -89,6 +101,15 @@ void jq_append_log_locked(uint64_t job_id, const char *data, size_t len);
 
 /* 1 if the state is final (no more output / no follow). */
 int jq_state_is_terminal(job_state_t s);
+
+/* Release preemption holds tied to Priority-1 `p1_job_id` (Section 10).
+ * _locked requires g_state_mutex held; unlocked variant acquires it and wakes scheduler. */
+int jq_release_preemption_hold_locked(uint64_t p1_job_id);
+int jq_release_preemption_hold(uint64_t p1_job_id);
+
+/* Total registry count and indexed lookup for scheduler-wide scans. Caller MUST hold g_state_mutex. */
+size_t jq_total_count_locked(void);
+sched_job_t *jq_at_locked(size_t i);
 
 /* Snapshot job status fields for MSG_STATUS_RESP. Returns 0 if found, -1 if not. */
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,

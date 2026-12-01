@@ -175,11 +175,27 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
     *nl = '\0';
     char *cmdline = nl + 1;
 
-    int cores = -1, tsec = -1, prio = -1, gpu = 0, transfer = 0;
+    int cores = -1, tsec = -1, prio = -1, gpu = 0, transfer = 0, preemptible = 0;
     long ram = -1;
-    if (sscanf(buf, "%d %ld %d %d %d %d", &cores, &ram, &tsec, &prio, &gpu, &transfer) != 6) {
+    int off = 0;
+    if (sscanf(buf, "%d %ld %d %d %d %d%n", &cores, &ram, &tsec, &prio, &gpu, &transfer, &off) != 6) {
         free(buf);
         return -1;
+    }
+
+    char *opts = buf + off;
+    char *osave = NULL;
+    for (char *tok = strtok_r(opts, " \t\r", &osave); tok; tok = strtok_r(NULL, " \t\r", &osave)) {
+        if (strcmp(tok, "preempt=1") == 0) {
+            preemptible = 1;
+        } else if (strcmp(tok, "preempt=0") == 0) {
+            preemptible = 0;
+        } else {
+            log_line("SCHEDULER", "Submit rejected from '%s': unsupported submit flag '%s'",
+                     username, tok);
+            free(buf);
+            return -1;
+        }
     }
 
     if (cores < 1 || ram < 1 || tsec < 1 || prio < 1 || prio > 3 || gpu < 0 ||
@@ -244,8 +260,8 @@ static int parse_and_submit(const char *username, const char *payload, uint32_t 
         snprintf(worker_cmd, sizeof worker_cmd, "%s", cmdline);
     }
 
-    *out_res = jq_submit(cores, (uint64_t)ram, tsec, prio, gpu, transfer,
-                         username, src_path, worker_cmd, out_job_id);
+    *out_res = jq_submit_ex(cores, (uint64_t)ram, tsec, prio, gpu, transfer,
+                            preemptible, username, src_path, worker_cmd, out_job_id);
     free(buf);
     return 0;
 }
@@ -359,7 +375,7 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
     }
 
     job_state_t prev = JOB_QUEUED;
-    int found = 0, cancelled = 0, need_kill = 0, worker_id = -1;
+    int found = 0, cancelled = 0, need_kill = 0, worker_id = -1, released_holds = 0;
     char owner[MAX_NAME] = "";
 
     pthread_mutex_lock(&g_state_mutex);
@@ -375,11 +391,15 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
                 jq_remove_queued_id_locked(job->job_id);
                 job->state = JOB_CANCELLED;
                 job->worker_id = -1;
+                job->preempt_hold_for = 0;
+                job->preempt_pending = 0;
                 cancelled = 1;
                 break;
             case JOB_RUNNING:
                 job->state = JOB_CANCELLED;
                 job->release_pending = 1;     /* freed when worker confirms */
+                job->preempt_pending = 0;
+                job->preempt_hold_for = 0;
                 worker_id = job->worker_id;   /* kept so the confirm matches */
                 need_kill = 1;
                 cancelled = 1;
@@ -388,12 +408,18 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
                 break;                        /* already final */
         }
         if (cancelled) {
+            released_holds = jq_release_preemption_hold_locked(job->job_id);
             snprintf(job->diagnosis, sizeof job->diagnosis,
                      "Cancelled by %.60s", username);
         }
     }
     pthread_cond_signal(&g_sched_cond);
     pthread_mutex_unlock(&g_state_mutex);
+
+    if (released_holds > 0) {
+        log_line("SCHEDULER", "Released %d preemption hold(s) after Job %llu cancelled",
+                 released_holds, jid);
+    }
 
     if (!found) {
         mn = snprintf(msg, sizeof msg, "Job %llu not found.\n", jid);
@@ -477,15 +503,30 @@ void handle_client_session(int fd, const char *username) {
 
                 job_state_t jstate;
                 int wid = -1;
+                int is_preemptible = 0;
                 char owner[MAX_NAME];
-                if (jid > 0 && jq_get_status((uint64_t)jid, &jstate, &wid, owner, sizeof owner) == 0) {
+                int status_found = 0;
+                if (jid > 0) {
+                    pthread_mutex_lock(&g_state_mutex);
+                    sched_job_t *sj = jq_find_locked((uint64_t)jid);
+                    if (sj) {
+                        status_found = 1;
+                        jstate = sj->state;
+                        wid = sj->worker_id;
+                        is_preemptible = sj->preemptible;
+                        snprintf(owner, sizeof owner, "%s", sj->username);
+                    }
+                    pthread_mutex_unlock(&g_state_mutex);
+                }
+                if (status_found) {
                     char wstr[32];
                     if (wid >= 0) snprintf(wstr, sizeof wstr, "%d", wid);
                     else snprintf(wstr, sizeof wstr, "None");
 
-                    char resp[192];
-                    int rn = snprintf(resp, sizeof resp, "%llu %s %s %s\n",
-                                      jid, osn_job_state_name(jstate), wstr, owner);
+                    char resp[256];
+                    int rn = snprintf(resp, sizeof resp, "%llu %s %s %s\n%s",
+                                      jid, osn_job_state_name(jstate), wstr, owner,
+                                      is_preemptible ? "Preemptible: yes\n" : "");
                     send_to_slot(slot, client_id, MSG_STATUS_RESP, resp, (uint32_t)rn);
                 } else {
                     char err[96];
