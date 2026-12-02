@@ -88,6 +88,7 @@ void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
             // Kill arrived right during fork(): terminate immediately.
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
+            log_line("WORKER", "Job %lld killed with SIGKILL (kill arrived during fork).", (long long)job_id);
         }
     } else {
         slot = alloc_slot_locked();
@@ -159,10 +160,6 @@ wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id) {
     wjob_kill_reason_t reason = (slot >= 0) ? g_jobs[slot].kill_reason : WJOB_KILL_NONE;
     pthread_mutex_unlock(&g_jobs_lock);
     return reason;
-}
-
-int wlink_job_cancel_requested(int64_t job_id) {
-    return wlink_job_kill_reason(job_id) != WJOB_KILL_NONE;
 }
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max) {

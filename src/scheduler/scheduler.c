@@ -2,6 +2,8 @@
 #include "job_queue.h"
 #include "worker_table.h"
 #include "client_table.h"
+#include "deps.h"
+#include "cron.h"
 #include "../common/log.h"
 #include "../common/net.h"
 #include "../common/protocol.h"
@@ -85,23 +87,6 @@ static int parse_args(int argc, char **argv, sched_cfg_t *cfg) {
     }
     return 0;
 }
-
-// static void determine_local_ip_for(const struct sockaddr_in *peer, char *out_ip, size_t sz) {
-//     snprintf(out_ip, sz, "127.0.0.1");
-//     int tmp = socket(AF_INET, SOCK_DGRAM, 0);
-//     if (tmp < 0) return;
-
-//     struct sockaddr_in dst = *peer;
-//     if (dst.sin_port == 0) dst.sin_port = htons(9);
-//     if (connect(tmp, (const struct sockaddr *)&dst, sizeof dst) == 0) {
-//         struct sockaddr_in local;
-//         socklen_t llen = sizeof local;
-//         if (getsockname(tmp, (struct sockaddr *)&local, &llen) == 0) {
-//             inet_ntop(AF_INET, &local.sin_addr, out_ip, (socklen_t)sz);
-//         }
-//     }
-//     close(tmp);
-// }
 
 static void *discovery_thread(void *arg) {
     const sched_cfg_t *cfg = (const sched_cfg_t *)arg;
@@ -205,7 +190,6 @@ typedef struct {
     int prio;
     int eff_prio;
     int gpu;
-    int transfer;
     int wire_transfer;
     int attempt;
     int has_hash;
@@ -272,6 +256,13 @@ static void *scheduler_loop_thread(void *arg) {
 
     pthread_mutex_lock(&g_state_mutex);
     while (g_running) {
+        /* Section 8 safety net: any path that finished a job without calling
+         * deps_resolve() itself is caught here. */
+        pthread_mutex_unlock(&g_state_mutex);
+        deps_resolve();
+        cron_tick();          /* Section 12: inject due cron copies (~once a second) */
+        pthread_mutex_lock(&g_state_mutex);
+
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
 
@@ -413,7 +404,6 @@ static void *scheduler_loop_thread(void *arg) {
             plan.prio = job->prio;
             plan.eff_prio = jq_effective_prio(job, now);
             plan.gpu = job->gpu;
-            plan.transfer = job->transfer;
             plan.wire_transfer = wire_transfer;
             plan.attempt = job->attempt;
             plan.has_hash = job->has_hash;
@@ -443,25 +433,33 @@ static void *scheduler_loop_thread(void *arg) {
                         w2->free_gpu += plan.gpu;
                         if (w2->running_jobs > 0) w2->running_jobs--;
                     }
+                    int failed = 0;
                     if (j2 && j2->state == JOB_RUNNING && j2->worker_id == plan.worker_id) {
                         j2->state = JOB_FAILED;
                         j2->worker_id = -1;
                         snprintf(j2->diagnosis, sizeof j2->diagnosis,
                                  "Scheduler could not read binary '%.180s'", plan.src_path);
+                        failed = 1;
+                    } else if (j2 && j2->state == JOB_CANCELLED && j2->release_pending &&
+                               j2->worker_id == plan.worker_id) {
+                        j2->release_pending = 0;   /* cancelled meanwhile; worker never got it */
                     }
                     if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
                         pthread_cond_signal(&g_sched_cond);
                     }
                     pthread_mutex_unlock(&g_state_mutex);
 
-                    log_line("SCHEDULER", "Job %llu RUNNING -> FAILED (unreadable binary '%s')",
-                             (unsigned long long)plan.job_id, plan.src_path);
-                    char ev[256];
-                    snprintf(ev, sizeof ev,
-                             "[Event] Job %llu FAILED. Reason: Could not read binary.\n",
-                             (unsigned long long)plan.job_id);
-                    ct_send_event(plan.username, ev);
-                    ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
+                    if (failed) {
+                        log_line("SCHEDULER", "Job %llu RUNNING -> FAILED (unreadable binary '%s')",
+                                 (unsigned long long)plan.job_id, plan.src_path);
+                        char ev[256];
+                        snprintf(ev, sizeof ev,
+                                 "[Event] Job %llu FAILED. Reason: Could not read binary.\n",
+                                 (unsigned long long)plan.job_id);
+                        ct_send_event(plan.username, ev);
+                        ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
+                        deps_resolve();                         /* Section 8 */
+                    }
 
                     pthread_mutex_lock(&g_state_mutex);
                     cluster_cores = wt_total_live_cores_locked();

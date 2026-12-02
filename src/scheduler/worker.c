@@ -1,6 +1,7 @@
 #include "worker_table.h"
 #include "job_queue.h"
 #include "client_table.h"
+#include "deps.h"
 #include "sched_state.h"
 #include "../common/log.h"
 #include "../common/net.h"
@@ -30,17 +31,6 @@ static void wt_clear_cache_locked(sched_worker_t *w) {
     w->cached_hashes = NULL;
     w->cached_count = 0;
     w->cached_cap = 0;
-}
-
-void wt_destroy(void) {
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        if (g_workers[i].fd >= 0) {
-            close(g_workers[i].fd);
-            g_workers[i].fd = -1;
-        }
-        wt_clear_cache_locked(&g_workers[i]);
-        pthread_mutex_destroy(&g_workers[i].send_mutex);
-    }
 }
 
 sched_worker_t *wt_get_slot_locked(int slot_idx) {
@@ -131,15 +121,6 @@ int wt_worker_remove_hash_locked(int slot_idx, const char *hash) {
     return -1;
 }
 
-int wt_worker_remove_hash_by_id_locked(int worker_id, const char *hash) {
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        if (g_workers[i].in_use && g_workers[i].worker_id == worker_id) {
-            return wt_worker_remove_hash_locked(i, hash);
-        }
-    }
-    return -1;
-}
-
 int wt_worker_replace_hashes_locked(int slot_idx, const char *const *hashes, size_t count) {
     sched_worker_t *w = wt_get_slot_locked(slot_idx);
     if (!w) return -1;
@@ -160,7 +141,7 @@ static void wt_effective_free_locked(const sched_worker_t *w, uint64_t for_job_i
     uint64_t r = w->free_ram_mb;
     int g = w->free_gpu;
 
-    size_t total = jq_total_count_locked();
+    size_t total = jq_job_count_locked();
     for (size_t i = 0; i < total; i++) {
         const sched_job_t *p = jq_at_locked(i);
         if (!p || p->job_id == for_job_id || p->state != JOB_QUEUED) continue;
@@ -334,7 +315,7 @@ int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
     sched_job_t *p1 = jq_find_locked(p1_job_id);
     if (!p1 || p1->state != JOB_QUEUED || p1->prio != 1 || max_victims < 1) return 0;
 
-    size_t total_jobs = jq_total_count_locked();
+    size_t total_jobs = jq_job_count_locked();
 
     /* Guard: if p1 already has kills in flight on an ALIVE worker, wait for them
      * rather than preempting additional victims. */
@@ -370,9 +351,6 @@ int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
         int eff_c = 0, eff_g = 0;
         uint64_t eff_r = 0;
         wt_effective_free_locked(w, p1_job_id, &eff_c, &eff_r, &eff_g);
-
-        preempt_cand_t cands[MAX_WORKERS]; /* grow dynamically if needed below */
-        (void)cands;
 
         size_t cap = 16, ncands = 0;
         preempt_cand_t *list = malloc(cap * sizeof *list);
@@ -744,6 +722,11 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
         ct_finish_log_followers((uint64_t)jid);
     }
 
+    /* Section 8: a finished job may release (or cancel) jobs waiting on it.
+     * Called after the COMPLETED/FAILED event, so the owner sees
+     * "Job 1 COMPLETED" before "Job 2 moved from WAITING to QUEUED". */
+    if (valid_transition || cancel_confirmed) deps_resolve();
+
     free(buf);
 }
 
@@ -861,6 +844,7 @@ static void handle_cache_miss_msg(int slot_idx, int worker_id,
 
     int requeued = 0;
     int cancel_freed = 0;
+    char owner[MAX_NAME] = "";
 
     pthread_mutex_lock(&g_state_mutex);
     sched_worker_t *w = wt_get_slot_locked(slot_idx);
@@ -882,6 +866,7 @@ static void handle_cache_miss_msg(int slot_idx, int worker_id,
             job->preempt_pending = 0;
             /* Section 13: missing cache triggers full resend, NOT a failed attempt. */
             jq_requeue_locked(job->job_id);
+            snprintf(owner, sizeof owner, "%s", job->username);
             requeued = 1;
         }
     }
@@ -892,6 +877,10 @@ static void handle_cache_miss_msg(int slot_idx, int worker_id,
         log_line("SCHEDULER",
                  "Job %llu cache miss (sha256 %.8s...) on Worker %d -> dropped hash, moved back to QUEUED",
                  jid, norm, worker_id);
+        char ev[160];
+        snprintf(ev, sizeof ev, "[Event] Job %llu moved back to QUEUED (cached binary missing on Worker %d, re-sending).\n",
+                 jid, worker_id);
+        ct_send_event(owner, ev);
     } else if (cancel_freed) {
         log_line("SCHEDULER",
                  "Job %llu cache miss on Worker %d while cancelled -> resources freed",
@@ -1000,6 +989,9 @@ static void emit_dead_worker_notifications(int worker_id, const char *reason,
         }
     }
     free(rescued);
+
+    /* Section 8: a job that just went FAILED_PERMANENT breaks everything waiting on it. */
+    if (nrescued > 0) deps_resolve();
 }
 
 void wt_check_heartbeats(void) {
@@ -1014,7 +1006,7 @@ void wt_check_heartbeats(void) {
         int nrescued;
     } hb_event_t;
 
-    hb_event_t events[MAX_WORKERS];
+    static hb_event_t events[MAX_WORKERS];  /* ~1 MB: too big for a macOS thread stack */
     int nev = 0;
     int any_state_change = 0;
 
@@ -1220,7 +1212,7 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
                     dw->state = WORKER_DRAINING;
                     active = dw->running_jobs;
                     /* Release holds for any P1 job that targeted this draining worker. */
-                    size_t tot = jq_total_count_locked();
+                    size_t tot = jq_job_count_locked();
                     for (size_t k = 0; k < tot; k++) {
                         sched_job_t *pj = jq_at_locked(k);
                         if (pj && pj->state == JOB_QUEUED &&

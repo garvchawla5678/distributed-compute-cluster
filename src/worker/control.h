@@ -17,9 +17,6 @@ void ctl_set_connection(int sched_fd, int worker_id);
 
 int ctl_send(uint32_t type, const void *payload, uint32_t len);
 
-// jobrun tells us which job is executing (-1 = none). 
-void ctl_set_running(int64_t job_id);
-
 int ctl_draining(void);
 int ctl_conn_lost(void);
 int ctl_has_pending(void);
@@ -29,7 +26,7 @@ void ctl_service(void);
 /* Wait up to timeout_ms for the scheduler socket / stdin / a signal.
  * Reads at most ONE scheduler message: a MSG_KILL_JOB is handled here, any
  * other message is queued for ctl_next_msg(). running_job_id = -1 if idle. */
-int ctl_wait(int64_t running_job_id, int timeout_ms);
+int ctl_wait(int timeout_ms);
 
 /* Next scheduler message: from the deferred queue first, otherwise a
  * blocking recv. Same return convention as recv_msg (0 = ok). */

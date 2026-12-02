@@ -8,14 +8,9 @@
 #define MAX_CLIENTS 256
 
 void ct_init(void);
-void ct_destroy(void);
 
 /* Push an [Event] line to all connected clients logged in as `username`. */
 void ct_send_event(const char *username, const char *event_line);
-
-/* Forward a MSG_JOB_OUTPUT payload ("<job_id>\n<bytes>") as MSG_LOGS_CHUNK
- * to any clients currently following `job_id`. */
-void ct_forward_log_chunk(uint64_t job_id, const char *payload, uint32_t len);
 
 /* Section 6: MSG_JOB_OUTPUT payload ("<job_id>\n<bytes>") -> append bytes to the
  * job's 64 KiB buffer AND forward to live followers, atomically w.r.t. a client

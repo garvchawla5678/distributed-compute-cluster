@@ -43,26 +43,53 @@ typedef struct {
      * the SIGKILL+waitpid with a MSG_JOB_RESULT, then they are released. */
     int release_pending;
 
+    /* Section 8: dependencies and groups. */
+    int group_id;          /* -group <id>; 0 = not in a group */
+    uint64_t *deps;        /* job ids this job waits for (g<id> already expanded) */
+    int ndeps;
+
     char *log_buf;
     size_t log_len;
     size_t log_cap;
 } sched_job_t;
 
 void jq_init(void);
-void jq_destroy(void);
 
-/* Submit a new job from a client. Enforces QUEUE_CAPACITY on QUEUED jobs.
- * Caller must NOT hold g_state_mutex.
- * On SUBMIT_OK, *out_job_id is set to the assigned job ID. */
-submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
-                          int gpu, int transfer, const char *username,
-                          const char *src_path, const char *cmd,
-                          uint64_t *out_job_id);
+/* Section 8: everything a submit can carry. */
+typedef struct {
+    int cores;
+    uint64_t ram_mb;
+    int time_sec;
+    int prio;
+    int gpu;
+    int transfer;
+    const char *username;
+    const char *src_path;
+    const char *cmd;
+    int group_id;              /* 0 = none */
+    int preemptible;
+    const char *depends_on;    /* raw "1,2,g3" from -depends-on, or NULL */
+} submit_spec_t;
 
-submit_result_t jq_submit_ex(int cores, uint64_t ram_mb, int time_sec, int prio,
-                             int gpu, int transfer, int preemptible,
-                             const char *username, const char *src_path,
-                             const char *cmd, uint64_t *out_job_id);
+/* Submit a job (Section 8 deps/groups). Caller must NOT hold g_state_mutex.
+ * Enforces QUEUE_CAPACITY on QUEUED jobs; transfer=1 binaries are hashed (Section 13).
+ * On SUBMIT_OK: *out_state is QUEUED, WAITING or CANCELLED (a dependency had
+ * already failed) and `info` holds the dep list / cancel reason.
+ * On SUBMIT_BAD_REQUEST: `info` holds a human-readable reason. */
+submit_result_t jq_submit_ex(const submit_spec_t *spec, uint64_t *out_job_id,
+                             job_state_t *out_state, char *info, size_t info_sz);
+
+/* Number of jobs ever created (ids are 1..count). Caller MUST hold g_state_mutex. */
+size_t jq_job_count_locked(void);
+
+/* Section 8: 1 = every dependency COMPLETED, 0 = still waiting,
+ * -1 = a dependency FAILED / FAILED_PERMANENT / CANCELLED (*bad_id set).
+ * Caller MUST hold g_state_mutex. */
+int jq_dep_verdict_locked(const sched_job_t *job, uint64_t *bad_id);
+
+/* Extra "key: value" lines for `status` (deps, group, reason). Locks g_state_mutex.
+ * Returns bytes written (0 if the job doesn't exist). */
+size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz);
 
 /* Re-queue an existing job internally (never dropped even if queue is full).
  * Caller MUST hold g_state_mutex. */
@@ -93,10 +120,7 @@ int jq_quota_should_skip_locked(size_t idx, int cluster_cores,
                                 uint64_t *out_rival_id,
                                 char *out_rival_user, size_t rsz);
 
-/* Append output bytes to a job's rolling 64 KiB log buffer (locks g_state_mutex). */
-void jq_append_log(uint64_t job_id, const char *data, size_t len);
-
-/* Same as jq_append_log but caller MUST already hold g_state_mutex. */
+/* Append to a job's rolling 64 KiB log buffer; caller MUST hold g_state_mutex. */
 void jq_append_log_locked(uint64_t job_id, const char *data, size_t len);
 
 /* 1 if the state is final (no more output / no follow). */
@@ -107,17 +131,11 @@ int jq_state_is_terminal(job_state_t s);
 int jq_release_preemption_hold_locked(uint64_t p1_job_id);
 int jq_release_preemption_hold(uint64_t p1_job_id);
 
-/* Total registry count and indexed lookup for scheduler-wide scans. Caller MUST hold g_state_mutex. */
-size_t jq_total_count_locked(void);
+/* i-th job ever created (0-based; count = jq_job_count_locked()). Caller MUST hold g_state_mutex. */
 sched_job_t *jq_at_locked(size_t i);
 
 /* Snapshot job status fields for MSG_STATUS_RESP. Returns 0 if found, -1 if not. */
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
                   char *username, size_t user_sz);
-
-/* Snapshot job logs for MSG_LOGS_REQ. Returns 0 if found, -1 if not.
- * Caller must free(*out_buf). */
-int jq_get_logs_snapshot(uint64_t job_id, char **out_buf, size_t *out_len,
-                         job_state_t *out_state);
 
 #endif

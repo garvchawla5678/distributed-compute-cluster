@@ -49,7 +49,6 @@ void wlink_job_end(int64_t job_id);
    0 if job_id was not found. */
 int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason);
 wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id);
-int wlink_job_cancel_requested(int64_t job_id);
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max);
 

@@ -36,7 +36,6 @@ typedef struct {
 } sched_worker_t;
 
 void wt_init(void);
-void wt_destroy(void);
 
 /* Find best ALIVE worker with enough free resources (considering active preemption
  * reservations for other jobs) using Step 3 tiebreak order:
@@ -50,7 +49,6 @@ int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
 int wt_worker_has_hash_locked(int slot_idx, const char *hash);
 int wt_worker_add_hash_locked(int slot_idx, const char *hash);
 int wt_worker_remove_hash_locked(int slot_idx, const char *hash);
-int wt_worker_remove_hash_by_id_locked(int worker_id, const char *hash);
 int wt_worker_replace_hashes_locked(int slot_idx, const char *const *hashes, size_t count);
 
 /* Reserve/release resources on worker slot. Caller MUST hold g_state_mutex. */
@@ -62,9 +60,7 @@ int wt_total_live_cores_locked(void);
 
 /* Send MSG_ASSIGN_JOB (and MSG_BINARY_CHUNK if bin != NULL) safely using slot's send_mutex.
  * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 on failure. */
-int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
-                size_t assign_len, uint64_t job_id,
-                const unsigned char *bin, size_t bin_len);
+int wt_send_job(int slot_idx, int worker_id, const char *assign_msg, size_t assign_len, uint64_t job_id, const unsigned char *bin, size_t bin_len);
 
 /* 5C / 10: send MSG_KILL_JOB "<job_id>[ PREEMPT]\n" to worker `worker_id`.
  * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 if the worker is gone. */
@@ -75,13 +71,7 @@ int wt_send_preempt(int worker_id, uint64_t job_id);
  * some ALIVE worker. If so, marks selected victims `preempt_pending=1` and
  * `preempt_hold_for=p1_job_id`, sets `p1->preempt_target_worker`, fills out params,
  * and returns 1. Otherwise returns 0. Caller MUST hold g_state_mutex. */
-int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
-                                 int gpu, int p1_preemptible,
-                                 int *out_worker_id,
-                                 uint64_t *out_victim_ids,
-                                 int *out_victim_prios,
-                                 int *out_nvictims,
-                                 int max_victims);
+int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb, int gpu, int p1_preemptible, int *out_worker_id, uint64_t *out_victim_ids, int *out_victim_prios, int *out_nvictims, int max_victims);
 
 /* Format MSG_NODES_RESP payload. Caller must NOT hold g_state_mutex.
  * Caller must free(*out_buf). */
