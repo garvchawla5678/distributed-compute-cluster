@@ -134,11 +134,7 @@ void ct_finish_log_followers(uint64_t job_id) {
 
 /* Section 8 (and later 10/12): optional "key=value" fields after the six
  * Milestone-1 numbers on the header line:
-<<<<<<< HEAD
  *   deps=1,2,g3   group=<id>   preempt=1   every=<sec>
-=======
- *   deps=1,2,g3   group=<id>   preempt=1
->>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
  * Unknown keys are rejected so typos don't silently do nothing. */
 static int parse_submit_extras(const char *rest, char *deps, size_t deps_sz,
                                int *group, int *preempt, int *every,

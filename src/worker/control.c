@@ -244,11 +244,7 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len) {
 
     if (jid > 0) {
         if (wlink_job_request_kill(jid, reason) > 0) {
-<<<<<<< HEAD
             log_line(t, "Job %lld killed with SIGKILL (%s).", (long long)jid,
-=======
-            log_line(t, "[OSN_KILLED] Job %lld killed with SIGKILL (%s).", (long long)jid,
->>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
                      reason == WJOB_KILL_PREEMPT ? "preempted by higher-priority job" : "cancel requested by scheduler");
             return CTL_EV_NONE;
         }
