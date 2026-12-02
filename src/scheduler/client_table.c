@@ -439,6 +439,7 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
                 job->worker_id = -1;
                 job->preempt_hold_for = 0;
                 job->preempt_pending = 0;
+                jq_free_ckpt_locked(job);     /* Section 14: a requeued job may hold one */
                 cancelled = 1;
                 break;
             case JOB_RUNNING:
@@ -502,58 +503,7 @@ static void handle_cancel_request(int slot, int client_id, const char *username,
     deps_resolve();                           /* Section 8: cancel cascades to dependents */
 }
 
-/* ---- Section 14: migrate <job_id> (Part C glue) ----
- *
- * Part A (job_queue / scheduler) owns the job-side bookkeeping and exports:
- *   int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
- *                                  char *err, size_t errsz);
- * Caller holds g_state_mutex. Returns 0 if the job exists, is RUNNING and is not
- * already migrating (it then sets migrate_pending and fills *worker_id and *seq =
- * the scheduler's checkpoint count for the job), or -1 with a one-line reason in
- * err ("Job 9 does not exist." / "Job 9 is not RUNNING (state QUEUED)."). */
-int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
-                               char *err, size_t errsz);
-
-/* Placeholder so the tree links before Part A merges. It is a WEAK symbol: once
- * Part A's real sched_begin_migrate_locked() is compiled in, the linker uses that
- * one and ignores this. Delete this block after Part A has merged. */
-__attribute__((weak))
-int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
-                               char *err, size_t errsz) {
-    (void)worker_id; (void)seq;
-    snprintf(err, errsz, "migrate is not available yet for Job %llu (scheduler part not merged).",
-             (unsigned long long)jid);
-    return -1;
-}
-
-/* MSG_KILL_JOB "<job_id> MIGRATE\n" to worker `worker_id`, same locking as
- * wt_send_kill(): find the slot under g_state_mutex, send under its send_mutex.
- * Caller must NOT hold g_state_mutex. Returns 0 on success, -1 if the worker is gone. */
-static int send_migrate_kill(int worker_id, uint64_t job_id) {
-    sched_worker_t *w = NULL;
-    pthread_mutex_lock(&g_state_mutex);
-    for (int i = 0; i < MAX_WORKERS; i++) {
-        sched_worker_t *c = wt_get_slot_locked(i);
-        if (c && c->worker_id == worker_id) { w = c; break; }
-    }
-    pthread_mutex_unlock(&g_state_mutex);
-    if (!w) return -1;
-
-    char msg[48];
-    int n = snprintf(msg, sizeof msg, "%llu MIGRATE\n", (unsigned long long)job_id);
-    int rc = -1;
-    pthread_mutex_lock(&w->send_mutex);
-    if (w->in_use && w->worker_id == worker_id && w->fd >= 0)
-        rc = send_msg(w->fd, MSG_KILL_JOB, msg, (uint32_t)n);
-    pthread_mutex_unlock(&w->send_mutex);
-    return rc;
-}
-
-/* Payload "<job_id>\n". Reply MSG_OK "Migrating Job ..." (the client prefixes
- * "[Client] ") or MSG_ERROR "<reason>". The reply goes out BEFORE the kill, so the
- * client always prints its line before the "[Event] Job N stopped ..." event. */
-static void handle_migrate_request(int slot, int client_id, const char *username,
-                                   const char *payload, uint32_t len) {
+static void handle_migrate_request(int slot, int client_id, const char *username, const char *payload, uint32_t len) {
     char *buf = strndup(payload ? payload : "", len);
     char *end = NULL;
     unsigned long long jid = buf ? strtoull(buf, &end, 10) : 0;
@@ -576,9 +526,6 @@ static void handle_migrate_request(int slot, int client_id, const char *username
     pthread_mutex_unlock(&g_state_mutex);
 
     if (rc != 0) {
-        size_t el = strlen(err);
-        while (el > 0 && err[el - 1] == '\n') err[--el] = '\0';
-        if (el == 0) snprintf(err, sizeof err, "Job %llu cannot be migrated.", jid);
         log_line("SCHEDULER", "Migrate of Job %llu by %s rejected: %s", jid, username, err);
         mn = snprintf(msg, sizeof msg, "%s\n", err);
         send_to_slot(slot, client_id, MSG_ERROR, msg, (uint32_t)mn);
@@ -595,15 +542,12 @@ static void handle_migrate_request(int slot, int client_id, const char *username
                       jid, worker_id);
     send_to_slot(slot, client_id, MSG_OK, msg, (uint32_t)mn);
 
-    int krc = send_migrate_kill(worker_id, (uint64_t)jid);
+    int krc = wt_send_migrate(worker_id, (uint64_t)jid);
     if (krc == 0) {
         log_line("SCHEDULER", "Job %llu migrate requested by %s (Worker %d, checkpoint #%u)",
                  jid, username, worker_id, (unsigned)seq);
     } else {
-        /* Worker unreachable: the dead-worker path (4C) will rescue the job and the
-         * checkpoint is re-sent on its next start, so the user still gets a move. */
-        log_line("SCHEDULER", "Job %llu migrate requested by %s, but Worker %d could not be reached "
-                 "(it will be rescued when the worker is declared DEAD)", jid, username, worker_id);
+        log_line("SCHEDULER", "Job %llu migrate requested by %s, but Worker %d could not be reached (it will be rescued when the worker is declared DEAD)", jid, username, worker_id);
     }
 }
 

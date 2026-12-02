@@ -184,6 +184,7 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
     snprintf(job->cmd, sizeof job->cmd, "%s", sp->cmd ? sp->cmd : "");
     job->group_id = sp->group_id > 0 ? sp->group_id : 0;
     job->preemptible = sp->preemptible ? 1 : 0;
+    /* Section 13: identify the program by content, computed before taking the lock. */
     if (sp->transfer && sp->src_path && *sp->src_path) {
         if (hash_file_hex(sp->src_path, job->binary_hash, NULL) != 0) {
             snprintf(info, info_sz, "Could not read binary '%s'.", sp->src_path);
@@ -199,6 +200,7 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
 
     pthread_mutex_lock(&g_state_mutex);
 
+    /* Section 8: resolve dependencies against the table as it is RIGHT NOW. */
     if (resolve_deps_locked(sp->depends_on, &job->deps, &job->ndeps, info, info_sz) != 0) {
         pthread_mutex_unlock(&g_state_mutex);
         free(job);
@@ -289,6 +291,14 @@ size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz) {
                        d ? osn_job_state_name(d->state) : "?");
             }
             APPEND("\n");
+        }
+        if (j->has_telem && j->state == JOB_RUNNING) {          /* Section 5D */
+            APPEND("Current RAM: %.1fMB / %lluMB Limit\n", j->rss_kb / 1024.0, (unsigned long long)j->ram_mb);
+            APPEND("Page Faults: %lu\n", j->faults);
+            APPEND("CPU Time: %.1fs\n", j->cpu_ms / 1000.0);
+        } else if (j->has_telem && jq_state_is_terminal(j->state)) {
+            APPEND("Peak RAM: %.1fMB / %lluMB Limit\n", j->peak_kb / 1024.0, (unsigned long long)j->ram_mb);
+            APPEND("CPU Time: %.1fs\n", j->cpu_ms / 1000.0);
         }
         if (j->group_id > 0) APPEND("Group: %d\n", j->group_id);
         if (j->preemptible) APPEND("Preemptible: yes\n");
@@ -514,12 +524,7 @@ int jq_release_preemption_hold_locked(uint64_t p1_job_id) {
     if (p1_job_id == 0) return 0;
     int released = 0;
     sched_job_t *p1 = jq_find_locked(p1_job_id);
-    if (p1) {
-        p1->preempt_target_worker = 0;
-        if (jq_state_is_terminal(p1->state) && !p1->release_pending) {
-            jq_free_ckpt_locked(p1);
-        }
-    }
+    if (p1) p1->preempt_target_worker = 0;
     for (size_t i = 0; i < g_jq.job_count; i++) {
         sched_job_t *j = g_jq.jobs[i];
         if (!j) continue;
@@ -565,39 +570,22 @@ void jq_free_ckpt_locked(sched_job_t *job) {
     job->ckpt = NULL;
 }
 
-int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
-                               char *err, size_t errsz) {
-    if (err && errsz > 0) err[0] = '\0';
+int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq, char *err, size_t errsz) {
+    unsigned long long id = (unsigned long long)jid;
     sched_job_t *job = jq_find_locked(jid);
-    if (!job) {
-        if (err && errsz > 0) {
-            snprintf(err, errsz, "Job %llu does not exist.\n", (unsigned long long)jid);
-        }
-        return -1;
+    if (!job)
+        snprintf(err, errsz, "Job %llu does not exist.", id);
+    else if (job->state != JOB_RUNNING)
+        snprintf(err, errsz, "Job %llu is not RUNNING (state %s).", id, osn_job_state_name(job->state));
+    else if (job->migrate_pending)
+        snprintf(err, errsz, "Job %llu is already being migrated.", id);
+    else if (job->preempt_pending)
+        snprintf(err, errsz, "Job %llu is already being preempted.", id);
+    else {
+        job->migrate_pending = 1;
+        *worker_id = job->worker_id;
+        *seq = job->ckpt_seq;
+        return 0;
     }
-    if (job->state != JOB_RUNNING) {
-        if (err && errsz > 0) {
-            snprintf(err, errsz, "Job %llu is not RUNNING (state %s).\n",
-                     (unsigned long long)jid, osn_job_state_name(job->state));
-        }
-        return -1;
-    }
-    if (job->migrate_pending) {
-        if (err && errsz > 0) {
-            snprintf(err, errsz, "Job %llu is already being migrated.\n",
-                     (unsigned long long)jid);
-        }
-        return -1;
-    }
-    if (job->preempt_pending) {
-        if (err && errsz > 0) {
-            snprintf(err, errsz, "Job %llu is already being preempted.\n",
-                     (unsigned long long)jid);
-        }
-        return -1;
-    }
-    job->migrate_pending = 1;
-    if (worker_id) *worker_id = job->worker_id;
-    if (seq) *seq = job->ckpt_seq;
-    return 0;
+    return -1;
 }

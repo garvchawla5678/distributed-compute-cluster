@@ -170,18 +170,12 @@ void ctl_service(void) {
     }
 }
 
-// Section 14: checkpoints the scheduler sent ahead of a job's MSG_ASSIGN_JOB.
-// Only the main thread touches this (serve + ctl_wait), so no lock.
-#define STASH_SLOTS 8
-static struct { int64_t job_id; unsigned char *buf; size_t len; } g_stash[STASH_SLOTS];
-static int g_stash_next = 0;
+static struct { int64_t job_id; unsigned char *buf; size_t len; } g_stash;
 
 static void stash_drop(int64_t job_id) {
-    for (int i = 0; i < STASH_SLOTS; i++) {
-        if (g_stash[i].buf && (job_id < 0 || g_stash[i].job_id == job_id)) {
-            free(g_stash[i].buf);
-            g_stash[i].buf = NULL;
-        }
+    if (g_stash.buf && (job_id < 0 || g_stash.job_id == job_id)) {
+        free(g_stash.buf);
+        g_stash.buf = NULL;
     }
 }
 
@@ -190,10 +184,16 @@ void ctl_stash_checkpoint(const void *payload, uint32_t len) {
     tag(t, sizeof t);
     const char *p = payload;
     const char *nl = p ? memchr(p, '\n', len) : NULL;
+    char hdr[64];                           /* payload is not NUL-terminated */
     long long jid = 0;
-    unsigned seq = 0;
     size_t clen = 0;
-    if (!nl || sscanf(p, "%lld %u %zu", &jid, &seq, &clen) != 3 || jid <= 0 ||
+    if (nl && (size_t)(nl - p) < sizeof hdr) {
+        memcpy(hdr, p, (size_t)(nl - p));
+        hdr[nl - p] = '\0';
+    } else {
+        hdr[0] = '\0';
+    }
+    if (sscanf(hdr, "%lld %*u %zu", &jid, &clen) != 2 || jid <= 0 ||
         clen != len - (size_t)(nl + 1 - p) || clen > CHECKPOINT_MAX_BYTES) {
         log_line(t, "Malformed checkpoint from scheduler; ignored.");
         return;
@@ -201,29 +201,18 @@ void ctl_stash_checkpoint(const void *payload, uint32_t len) {
     unsigned char *copy = malloc(clen ? clen : 1);
     if (!copy) return;
     memcpy(copy, nl + 1, clen);
-    stash_drop(jid);                        /* a newer one replaces the older */
-    int slot = -1;
-    for (int i = 0; i < STASH_SLOTS && slot < 0; i++) if (!g_stash[i].buf) slot = i;
-    if (slot < 0) {                         /* full: evict round-robin (job never assigned) */
-        slot = g_stash_next;
-        g_stash_next = (g_stash_next + 1) % STASH_SLOTS;
-        free(g_stash[slot].buf);
-    }
-    g_stash[slot].job_id = jid;
-    g_stash[slot].buf = copy;
-    g_stash[slot].len = clen;
+    stash_drop(-1);
+    g_stash.job_id = jid;
+    g_stash.buf = copy;
+    g_stash.len = clen;
 }
 
 int ctl_take_checkpoint(int64_t job_id, unsigned char **buf, size_t *len) {
-    for (int i = 0; i < STASH_SLOTS; i++) {
-        if (g_stash[i].buf && g_stash[i].job_id == job_id) {
-            *buf = g_stash[i].buf;
-            *len = g_stash[i].len;
-            g_stash[i].buf = NULL;
-            return 1;
-        }
-    }
-    return 0;
+    if (!g_stash.buf || g_stash.job_id != job_id) return 0;
+    *buf = g_stash.buf;
+    *len = g_stash.len;
+    g_stash.buf = NULL;
+    return 1;
 }
 
 // kill while busy
@@ -260,8 +249,6 @@ static int cancel_pending_job(int64_t job_id, wjob_kill_reason_t reason, const c
         if (prev) prev->next = after; else g_head = after;
         free(p->payload);
         free(p);
-        g_tail = NULL;                        
-        for (pend_t *q = g_head; q; q = q->next) g_tail = q;
 
         stash_drop(job_id);                   /* its checkpoint (if any) won't be used here */
         for (pend_t **pp = &g_head; *pp; ) {  /* nor one still waiting in the queue */

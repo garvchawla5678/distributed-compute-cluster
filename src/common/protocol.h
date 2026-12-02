@@ -95,28 +95,6 @@ typedef enum {
     MSG_OK                = 91   
 } msg_type_t;
 
-/* ---- Section 14 payload formats (checkpoints & migration) ----
- *
- * MSG_MIGRATE     client -> scheduler   "<job_id>\n"
- *     reply MSG_OK    "Migrating Job <id> off Worker <w>. It will resume from checkpoint #<n>.\n"
- *                     (n = 0: "... It will restart from the beginning (no checkpoint yet).\n")
- *                     The client prints it with a "[Client] " prefix.
- *        or MSG_ERROR "Job <id> does not exist.\n" | "Job <id> is not RUNNING (state X).\n"
- * MSG_KILL_JOB    scheduler -> worker   "<job_id> MIGRATE\n"
- *     worker: SIGTERM the job's process group, SIGKILL after MIGRATE_GRACE_SEC if still alive,
- *     one last checkpoint check, then MSG_JOB_RESULT "<job_id> MIGRATED -1 Migrated by request\n".
- *     If the job finished on its own during the grace period, report COMPLETED/FAILED as usual.
- * MSG_CHECKPOINT  "<job_id> <seq> <len>\n<len raw bytes>", len <= CHECKPOINT_MAX_BYTES
- *     worker -> scheduler: $OSN_CHECKPOINT_DIR/state changed (seq = worker-local counter, info only).
- *        The scheduler accepts it only from the worker the job is RUNNING on, and numbers
- *        checkpoints itself (#1, #2, ...) across all workers; that number is shown to users.
- *     scheduler -> worker: restore before start, sent IMMEDIATELY BEFORE that job's
- *        MSG_ASSIGN_JOB under the same send_mutex (checkpoint, then assign, then binary).
- * MSG_STATUS_RESP extra line "Checkpoint: #<n>, <bytes> bytes, <age>s ago" | "Checkpoint: none"
- * MSG_EVENT       "[Event] Job <id> stopped on Worker <w> and moved back to QUEUED; it resumes from checkpoint #<n>.\n"
- */
-
-
 typedef enum {
     SUBMIT_OK = 0,        // accepted
     SUBMIT_QUEUE_FULL,    // queue at capacity

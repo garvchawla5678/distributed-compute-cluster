@@ -261,7 +261,7 @@ static void *scheduler_loop_thread(void *arg) {
     while (g_running) {
         pthread_mutex_unlock(&g_state_mutex);
         deps_resolve();
-        cron_tick();         
+        cron_tick();          /* Section 12: inject due cron copies (~once a second) */
         pthread_mutex_lock(&g_state_mutex);
 
         struct timespec now;

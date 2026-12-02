@@ -1,10 +1,13 @@
 #include "wlink.h"
 #include "../common/log.h"
 #include "../common/net.h"
+#include "../common/protocol.h"
 
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 static pthread_mutex_t g_send_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_fd = -1;
@@ -19,7 +22,22 @@ typedef struct {
     double cpu_sec;
     unsigned long faults;
     wjob_kill_reason_t kill_reason;
+    long long term_at_ms;   // Section 14: when SIGTERM was sent for a migrate (0 = not yet) 
 } wjob_t;
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int signal_job_locked(wjob_t *j) {
+    int sig = (j->kill_reason == WJOB_KILL_MIGRATE) ? SIGTERM : SIGKILL;
+    kill(-j->pid, sig);
+    kill(j->pid, sig);
+    if (sig == SIGTERM && !j->term_at_ms) j->term_at_ms = mono_ms();
+    return sig;
+}
 
 static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static wjob_t g_jobs[MAX_WORKER_JOBS];
@@ -86,9 +104,7 @@ void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
         j->ram_limit_mb = ram_limit_mb;
         if (j->kill_reason != WJOB_KILL_NONE && pid > 0) {
             // Kill arrived right during fork(): act on it now (migrate = SIGTERM, jobrun enforces the grace).
-            int sig = (j->kill_reason == WJOB_KILL_MIGRATE) ? SIGTERM : SIGKILL;
-            kill(-pid, sig);
-            kill(pid, sig);
+            int sig = signal_job_locked(j);
             log_line("WORKER", "Job %lld sent %s (kill arrived during fork).", (long long)job_id, sig == SIGTERM ? "SIGTERM" : "SIGKILL");
         }
     } else {
@@ -144,9 +160,7 @@ int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason) {
             g_jobs[slot].kill_reason = reason;
         }
         if (g_jobs[slot].pid > 0) {
-            int sig = (g_jobs[slot].kill_reason == WJOB_KILL_MIGRATE) ? SIGTERM : SIGKILL;
-            kill(-g_jobs[slot].pid, sig);
-            kill(g_jobs[slot].pid, sig);
+            signal_job_locked(&g_jobs[slot]);
             rc = 1;
         } else {
             rc = 2; 
@@ -154,6 +168,25 @@ int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason) {
     }
     pthread_mutex_unlock(&g_jobs_lock);
     return rc;
+}
+
+void wlink_job_flush_telemetry(int64_t job_id) {
+    char buf[160];
+    int n = 0;
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    if (slot >= 0 && g_jobs[slot].pid > 0)     /* "<load> <n>\n<id> <rss> <peak> <cpu_ms> <faults>\n"; load -1 = n/a */
+        n = snprintf(buf, sizeof buf, "-1 1\n%lld %llu %llu %ld %lu\n", (long long)job_id, (unsigned long long)g_jobs[slot].rss_kb, (unsigned long long)g_jobs[slot].peak_kb, (long)(g_jobs[slot].cpu_sec * 1000.0), g_jobs[slot].faults);
+    pthread_mutex_unlock(&g_jobs_lock);
+    if (n > 0) wlink_send(MSG_HEARTBEAT, buf, (uint32_t)n);
+}
+
+long long wlink_job_migrate_age_ms(int64_t job_id) {
+    pthread_mutex_lock(&g_jobs_lock);
+    int slot = find_slot_locked(job_id);
+    long long age = (slot >= 0 && g_jobs[slot].kill_reason == WJOB_KILL_MIGRATE && g_jobs[slot].term_at_ms) ? mono_ms() - g_jobs[slot].term_at_ms : -1;
+    pthread_mutex_unlock(&g_jobs_lock);
+    return age;
 }
 
 wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id) {

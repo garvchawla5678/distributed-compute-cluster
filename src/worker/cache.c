@@ -319,7 +319,7 @@ static int write_atomic_file(const char *dir, const char *dest_path,
         return -1;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
     if (fd < 0) return -1;
 
     if (len > 0 && write_n(fd, data, len) != (ssize_t)len) {
@@ -596,7 +596,7 @@ int cache_acquire(int worker_id, int64_t job_id, const char *hash,
     }
 
     cache_entry_t *e = &g_entries[idx];
-    int fd = open(e->path, O_RDONLY);
+    int fd = open(e->path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         log_line(tag, "Cache MISS job %lld: cached file '%s' missing/unreadable (%s); dropping stale entry.",
                  (long long)job_id, e->path, strerror(errno));

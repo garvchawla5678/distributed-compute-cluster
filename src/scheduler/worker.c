@@ -178,6 +178,14 @@ static void wt_effective_free_locked(const sched_worker_t *w, uint64_t for_job_i
     if (out_r) *out_r = r;
     if (out_g) *out_g = g;
 }
+
+/* Returns non-zero if `cand` is strictly preferred over `curr` per
+   Section 13 + 4D + Order of Scheduling Decisions step 4:
+     (a) Idle (0 running jobs) over busy
+     (b) Binary already cached over not cached (within idle/busy group)
+     (c) Lowest CPU load (Section 4D)
+     (d) Fewest running jobs (Section 4D)
+     (e) Most free cores, then lowest worker_id (deterministic tiebreak) */
 static int is_better_worker(const sched_worker_t *cand, const sched_worker_t *curr,
                             int cand_cached, int curr_cached) {
     int cand_idle = (cand->running_jobs == 0);
@@ -665,47 +673,24 @@ static void handle_job_output_msg(const char *payload, uint32_t len) {
 
     size_t dlen = len - (hlen + 1);
     if (dlen > 0) {
+        /* Section 6: store in the 64 KiB ring buffer AND push to live followers
+           atomically, so a client starting `logs -f` never misses/duplicates bytes. */
         ct_append_and_forward(job_id, payload, len);
     }
 }
 
-static int parse_u64_strict(const char **p, uint64_t *out) {
-    const char *s = *p;
-    while (*s == ' ' || *s == '\t') s++;
-    if (!isdigit((unsigned char)*s)) return -1;
-    errno = 0;
-    char *end = NULL;
-    unsigned long long val = strtoull(s, &end, 10);
-    if (errno != 0 || end == s) return -1;
-    *p = end;
-    *out = (uint64_t)val;
-    return 0;
-}
-
+/* Section 14: MSG_CHECKPOINT "<job_id> <seq> <len>\n<len bytes>" from a worker.
+ * The worker's <seq> is informational; the scheduler numbers checkpoints itself. */
 static void handle_checkpoint_msg(int slot_idx, int worker_id,
                                   const char *payload, uint32_t len) {
-    if (!payload || len == 0) return;
-    const char *nl = memchr(payload, '\n', len);
-    if (!nl) return;
-
-    size_t hdr_len = (size_t)(nl - payload);
-    if (hdr_len == 0 || hdr_len >= 127) return;
-
-    char hdr[128];
-    memcpy(hdr, payload, hdr_len);
-    hdr[hdr_len] = '\0';
-    if (hdr_len > 0 && hdr[hdr_len - 1] == '\r') hdr[hdr_len - 1] = '\0';
-
-    const char *p = hdr;
-    uint64_t jid = 0, wseq = 0, clen = 0;
-    if (parse_u64_strict(&p, &jid) != 0 || jid == 0 ||
-        parse_u64_strict(&p, &wseq) != 0 ||
-        parse_u64_strict(&p, &clen) != 0) {
-        return;
-    }
-    (void)wseq; /* worker-local counter; scheduler maintains authoritative count */
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '\0') return;
+    const char *nl = payload ? memchr(payload, '\n', len) : NULL;
+    char hdr[64];                           /* payload is not NUL-terminated */
+    if (!nl || (size_t)(nl - payload) >= sizeof hdr) return;
+    memcpy(hdr, payload, (size_t)(nl - payload));
+    hdr[nl - payload] = '\0';
+    unsigned long long jid = 0, clen = 0;
+    unsigned wseq = 0;
+    if (sscanf(hdr, "%llu %u %llu", &jid, &wseq, &clen) != 3 || jid == 0) return;
 
     if (clen > CHECKPOINT_MAX_BYTES) {
         log_line("SCHEDULER",
@@ -836,6 +821,8 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
             }
         }
     }
+    /* A requeued job wakes the scheduler only AFTER its "moved back to QUEUED"
+     * event is sent, so the client never sees "RUNNING on Worker N" first. */
     if (!migrated_requeued && !preempt_requeued) {
         pthread_cond_signal(&g_sched_cond);
     }
@@ -845,25 +832,15 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
         log_line("SCHEDULER", "Job %llu kill confirmed by Worker %d (%s); freed %d cores, %lluMB",
                  jid, worker_id, *diag ? diag : outcome_str, freed_cores, freed_ram);
     } else if (migrated_requeued) {
-        if (migrated_ckpt_seq > 0) {
-            log_line("SCHEDULER",
-                     "Job %llu RUNNING -> QUEUED (migrated off Worker %d, checkpoint #%u)",
-                     jid, worker_id, migrated_ckpt_seq);
-            char ev[256];
-            snprintf(ev, sizeof ev,
-                     "[Event] Job %llu stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%u.\n",
-                     jid, worker_id, migrated_ckpt_seq);
-            ct_send_event(owner, ev);
-        } else {
-            log_line("SCHEDULER",
-                     "Job %llu RUNNING -> QUEUED (migrated off Worker %d, no checkpoint)",
-                     jid, worker_id);
-            char ev[256];
-            snprintf(ev, sizeof ev,
-                     "[Event] Job %llu stopped on Worker %d and moved back to QUEUED; it restarts from the beginning (no checkpoint yet).\n",
-                     jid, worker_id);
-            ct_send_event(owner, ev);
-        }
+        char from[64] = "the beginning (no checkpoint yet)";
+        if (migrated_ckpt_seq > 0) snprintf(from, sizeof from, "checkpoint #%u", migrated_ckpt_seq);
+        log_line("SCHEDULER", "Job %llu RUNNING -> QUEUED (migrated off Worker %d, resumes from %s)",
+                 jid, worker_id, from);
+        char ev[256];
+        snprintf(ev, sizeof ev,
+                 "[Event] Job %llu stopped on Worker %d and moved back to QUEUED; it %s from %s.\n",
+                 jid, worker_id, migrated_ckpt_seq > 0 ? "resumes" : "restarts", from);
+        ct_send_event(owner, ev);
         sched_wakeup();
     } else if (preempt_requeued) {
         log_line("SCHEDULER", "Job %llu RUNNING -> QUEUED (preempted on Worker %d for Job %llu)",
@@ -933,6 +910,22 @@ static void collect_running_owners_locked(int worker_id, char owners[][MAX_NAME]
         if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
             add_unique_owner(owners, nowners, cap, job->username);
         }
+    }
+}
+
+/* Section 5D: store each RUNNING job's telemetry from a heartbeat. Lock held. */
+static void apply_job_telemetry_locked(int worker_id, const char *hb) {
+    for (const char *ln = hb ? strchr(hb, '\n') : NULL; ln && *++ln; ln = strchr(ln, '\n')) {
+        long long jid; unsigned long long rss, peak; long cpu_ms; unsigned long faults;
+        if (sscanf(ln, "%lld %llu %llu %ld %lu", &jid, &rss, &peak, &cpu_ms, &faults) != 5) continue;
+        sched_job_t *j = jq_find_locked((uint64_t)jid);
+        if (!j || j->state != JOB_RUNNING || j->worker_id != worker_id) continue;
+        j->rss_kb = rss;
+        if (peak > j->peak_kb) j->peak_kb = peak;
+        if (rss > j->peak_kb) j->peak_kb = rss;
+        j->cpu_ms = cpu_ms;
+        j->faults = faults;
+        j->has_telem = 1;
     }
 }
 
@@ -1097,6 +1090,8 @@ static void mark_worker_dead_locked(sched_worker_t *w, const char *reason,
         if (job->state == JOB_QUEUED && job->preempt_target_worker == w->worker_id) {
             jq_release_preemption_hold_locked(job->job_id);
         }
+        /* 5C: a cancelled job whose kill was never confirmed -- the worker is
+         * gone, so there is nothing left to release. */
         if (job->state == JOB_CANCELLED && job->release_pending &&
             job->worker_id == w->worker_id) {
             job->release_pending = 0;
@@ -1187,7 +1182,7 @@ void wt_check_heartbeats(void) {
         int nrescued;
     } hb_event_t;
 
-    static hb_event_t events[MAX_WORKERS];  
+    static hb_event_t events[MAX_WORKERS];  /* ~1 MB: too big for a macOS thread stack */
     int nev = 0;
     int any_state_change = 0;
 
@@ -1264,8 +1259,6 @@ void wt_check_heartbeats(void) {
 }
 
 static void handle_worker_disconnect(int slot_idx, int worker_id) {
-    rescued_job_t *rescued = NULL;
-    int nrescued = 0;
     char owners[64][MAX_NAME];
     int nowners = 0;
     int transition = 0;
@@ -1291,17 +1284,19 @@ static void handle_worker_disconnect(int slot_idx, int worker_id) {
         }
     }
     if (w && w->worker_id == worker_id && w->state != WORKER_DEAD) {
-        mark_worker_dead_locked(w, "disconnected",
-                                &rescued, &nrescued,
-                                owners, &nowners, 64);
+        transition = (w->state != WORKER_SUSPECTED);
+        w->state = WORKER_SUSPECTED;
+        if (w->missed_heartbeats < 1) w->missed_heartbeats = 1;
+        if (transition) collect_running_owners_locked(worker_id, owners, &nowners, 64);
         pthread_cond_signal(&g_sched_cond);
-        transition = 1;
     }
     pthread_mutex_unlock(&g_state_mutex);
 
     if (transition) {
-        emit_dead_worker_notifications(worker_id, "disconnected",
-                                       rescued, nrescued, owners, nowners);
+        log_line("SCHEDULER", "Worker %d -> SUSPECTED (connection lost; DEAD after %d missed heartbeats)", worker_id, HB_DEAD_MISSES);
+        char ev[160];
+        snprintf(ev, sizeof ev, "[Event] WARNING: Worker %d SUSPECTED (connection lost).\n", worker_id);
+        for (int i = 0; i < nowners; i++) ct_send_event(owners[i], ev);
     }
 }
 
@@ -1414,18 +1409,11 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
             }
             case MSG_HEARTBEAT: {
                 double parsed_load = -1.0;
-                if (payload && len > 0) {
-                    char *hb = strndup((const char *)payload, len);
-                    if (hb) {
-                        char *endp = NULL;
-                        double v = strtod(hb, &endp);
-                        if (endp != hb) {
-                            if (v < 0.0) v = 0.0;
-                            if (v > 100.0) v = 100.0;
-                            parsed_load = v;
-                        }
-                        free(hb);
-                    }
+                char *hb = (payload && len > 0) ? strndup((const char *)payload, len) : NULL;
+                if (hb) {
+                    char *endp = NULL;
+                    double v = strtod(hb, &endp);
+                    if (endp != hb && v >= 0.0) parsed_load = v > 100.0 ? 100.0 : v;
                 }
 
                 int recovered = 0;
@@ -1440,6 +1428,7 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
                     if (parsed_load >= 0.0) {
                         wk->cpu_load = parsed_load;
                     }
+                    apply_job_telemetry_locked(worker_id, hb);
                     if (wk->state == WORKER_SUSPECTED) {
                         wk->state = WORKER_ALIVE;
                         recovered = 1;
@@ -1450,6 +1439,7 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
                     }
                 }
                 pthread_mutex_unlock(&g_state_mutex);
+                free(hb);
 
                 if (recovered) {
                     log_line("SCHEDULER", "Worker %d SUSPECTED -> ALIVE (heartbeat received)",

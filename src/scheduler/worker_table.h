@@ -70,6 +70,7 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg, size_t assi
 int wt_send_kill(int worker_id, uint64_t job_id);
 int wt_send_preempt(int worker_id, uint64_t job_id);
 int wt_send_migrate(int worker_id, uint64_t job_id);
+
 int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb, int gpu, int p1_preemptible, int *out_worker_id, uint64_t *out_victim_ids, int *out_victim_prios, int *out_nvictims, int max_victims);
 
 /* Format MSG_NODES_RESP payload. Caller must NOT hold g_state_mutex.

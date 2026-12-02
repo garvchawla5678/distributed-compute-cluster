@@ -53,6 +53,11 @@ wjob_kill_reason_t wlink_job_kill_reason(int64_t job_id);
 
 int wlink_jobs_snapshot(wjob_snap_t out[], int max);
 
+/* ms since a migrate's SIGTERM was sent, or -1 if none (jobrun SIGKILLs after the grace). */
+long long wlink_job_migrate_age_ms(int64_t job_id);
+/* Section 5D: send the job's last telemetry sample (heartbeat format) before its result. */
+void wlink_job_flush_telemetry(int64_t job_id);
+
 /* Jobs accepted and not yet finished (wlink_job_accepted(+1) before the job
  thread starts, (-1) when it ends). Drain waits for this to reach 0. */
 void wlink_job_accepted(int delta);

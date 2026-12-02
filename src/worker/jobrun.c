@@ -97,14 +97,14 @@ static const char *signal_phrase(int sig) {
 
 static int copy_file_to(const char *src_path, const char *dst_path, int *missing_src) {
     if (missing_src) *missing_src = 0;
-    int sfd = open(src_path, O_RDONLY);
+    int sfd = open(src_path, O_RDONLY | O_CLOEXEC);
     if (sfd < 0) {
         if (missing_src && (errno == ENOENT || errno == EACCES || errno == ENOTDIR))
             *missing_src = 1;
         return -1;
     }
 
-    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+    int dfd = open(dst_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);   /* no leak into a concurrent fork: ETXTBSY */
     if (dfd < 0) {
         close(sfd);
         return -1;
@@ -165,17 +165,19 @@ typedef struct {        // what the watcher last saw of checkpoint/state
 
 // Delete every file in the checkpoint dir, then the dir itself
 static void remove_ckpt_dir(const char *ckdir) {
-    DIR *d = opendir(ckdir);
-    if (d) {
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-            char p[PATH_MAX];
-            snprintf(p, sizeof p, "%s/%s", ckdir, e->d_name);
-            unlink(p);
-        }
-        closedir(d);
+    int dfd = open(ckdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!d) {
+        if (dfd >= 0) close(dfd);
+        unlink(ckdir);
+        return;
     }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        unlinkat(dfd, e->d_name, 0);        /* relative to the opened dir: no path games */
+    }
+    closedir(d);
     rmdir(ckdir);
 }
 
@@ -206,7 +208,7 @@ static void ckpt_setup(const job_spec_t *js, const char *tag, const char *ckdir,
     char tmp[PATH_MAX], dst[PATH_MAX];
     snprintf(tmp, sizeof tmp, "%s/" CHECKPOINT_FILE ".restore", ckdir);
     snprintf(dst, sizeof dst, "%s/" CHECKPOINT_FILE, ckdir);
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0 || write_n(fd, js->ckpt, js->ckpt_len) != (ssize_t)js->ckpt_len || close(fd) != 0 ||
         rename(tmp, dst) != 0) {
         if (fd >= 0) close(fd);
@@ -226,7 +228,7 @@ static void ckpt_poll(int64_t job_id, const char *tag, const char *ckdir, ckpt_w
     char path[PATH_MAX];
     snprintf(path, sizeof path, "%s/" CHECKPOINT_FILE, ckdir);
     struct stat st;
-    if (stat(path, &st) != 0) return;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return;   /* ignore symlinks etc. */
     if (st.st_ino == cw->ino && st.st_size == cw->size &&
         st.st_mtime == cw->mtime_s && ST_MTIME_NS(st) == cw->mtime_ns) return;
     ckpt_note(&st, cw);                     
@@ -234,8 +236,10 @@ static void ckpt_poll(int64_t job_id, const char *tag, const char *ckdir, ckpt_w
         log_line(tag, "Job %lld checkpoint too large (%lld bytes > %d); ignored.", (long long)job_id, (long long)st.st_size, CHECKPOINT_MAX_BYTES);
         return;
     }
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);   /* swapped for a link after lstat? refuse */
+    struct stat fst;
     if (fd < 0) return;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return; }
     char hdr[64];
     char *buf = malloc(sizeof hdr + CHECKPOINT_MAX_BYTES + 1);
     if (!buf) { close(fd); return; }
@@ -268,11 +272,6 @@ static int handle_pre_fork_kill(const job_spec_t *js, const char *tag, const cha
     return 1;
 }
 
-static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, const char *cached_path, int is_root, int worker_id) {
     char tag[32];
@@ -308,7 +307,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         unlink(binpath);
 
         if (binary_bytes != NULL) {
-            int bfd = open(binpath, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+            int bfd = open(binpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);  
             if (bfd < 0 || (binary_len > 0 && write_n(bfd, binary_bytes, binary_len) != (ssize_t)binary_len)) {
                 if (bfd >= 0) close(bfd);
                 unlink(binpath);
@@ -413,7 +412,8 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         /* Step 3: CPU time limit */
         struct rlimit rl;
-        rl.rlim_cur = rl.rlim_max = (rlim_t)js->time_sec;
+        rl.rlim_cur = (rlim_t)js->time_sec;      /* SIGXCPU at the limit (reported as timeout); */
+        rl.rlim_max = (rlim_t)js->time_sec + 1;  /* hard = soft would make the kernel SIGKILL */
         setrlimit(RLIMIT_CPU, &rl);
 
         /* Step 4: memory limit */
@@ -435,7 +435,13 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             snprintf(selfpath, sizeof selfpath, "./%s", exec_name);
             argv[0] = selfpath;
         }
-        execvp(js->transfer != 0 ? argv[0] : saved0, argv);
+        /* ETXTBSY: another job thread's fork may briefly still hold our staged binary
+         * open for writing (until that child execs). Retry for up to ~0.5 s. */
+        for (int tries = 0; tries < 50; tries++) {
+            execvp(js->transfer != 0 ? argv[0] : saved0, argv);
+            if (errno != ETXTBSY) break;
+            usleep(10000);
+        }
         fprintf(stderr, "execvp(%s) failed: %s\n", argv[0], strerror(errno));
         fflush(stderr);
         _exit(127);
@@ -452,14 +458,13 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
     wjob_kill_reason_t req_kill = WJOB_KILL_NONE;
     const char *kill_reason = NULL;
     char timeout_reason[64];        /* per-thread: several jobs run at once */
-    long long migrate_seen_ms = 0;  /* when we first saw a MIGRATE request (SIGTERM already sent) */
 
     for (;;) {
         int status;
         pid_t w = waitpid(pid, &status, WNOHANG);
         if (w == pid) {
             /* Final flush of output. */
-            if (logfd < 0) logfd = open(logpath, O_RDONLY);
+            if (logfd < 0) logfd = open(logpath, O_RDONLY | O_CLOEXEC);
             if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
             ckpt_poll(js->job_id, tag, ckdir, &cw);
 
@@ -488,7 +493,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             } else if (WIFSIGNALED(status)) {
                 int sig = WTERMSIG(status);
                 code = sig;
-                if (sig == SIGXCPU) {
+                if (sig == SIGXCPU || (sig == SIGKILL && time(NULL) - start >= js->time_sec)) {
                     snprintf(diag, sizeof diag, "Wall-clock timeout exceeded (%ds limit)", js->time_sec);
                 } else {
                     snprintf(diag, sizeof diag, "Terminated by signal %d (%s)", sig, signal_phrase(sig));
@@ -504,6 +509,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             else
                 log_line(tag, "Job %lld FAILED. Diagnosis: %s", (long long)js->job_id, diag);
 
+            wlink_job_flush_telemetry(js->job_id);         /* Section 5D: final sample -> Peak RAM */
             send_result(js->job_id, outcome, code, diag);   /* no-op if the scheduler link is gone */
             {
                 uint64_t peak_kb = wlink_job_peak(js->job_id);
@@ -513,7 +519,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             break;
         }
 
-        if (logfd < 0) logfd = open(logpath, O_RDONLY);
+        if (logfd < 0) logfd = open(logpath, O_RDONLY | O_CLOEXEC);
         if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
         ckpt_poll(js->job_id, tag, ckdir, &cw);
 
@@ -524,9 +530,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         if (!killed_by_us) {
             wjob_kill_reason_t wk = wlink_job_kill_reason(js->job_id);
             if (wk == WJOB_KILL_MIGRATE) {
-                if (!migrate_seen_ms) {
-                    migrate_seen_ms = mono_ms();
-                } else if (mono_ms() - migrate_seen_ms >= MIGRATE_GRACE_SEC * 1000LL) {
+                if (wlink_job_migrate_age_ms(js->job_id) >= MIGRATE_GRACE_SEC * 1000LL) {
                     kill(-pid, SIGKILL);
                     kill(pid, SIGKILL);
                     killed_by_us = 1;

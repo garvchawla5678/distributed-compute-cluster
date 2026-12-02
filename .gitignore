@@ -13,3 +13,13 @@ tests/bin/
 *.swo
 .DS_Store
 Thumbs.db
+
+osn_job_*/
+cache/
+
+__pycache__/
+*.sw?
+sample_test/*
+!sample_test/Makefile
+!sample_test/*.md
+!sample_test/src/
