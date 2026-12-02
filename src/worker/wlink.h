@@ -19,7 +19,8 @@
 typedef enum {
     WJOB_KILL_NONE = 0,
     WJOB_KILL_CANCEL = 1,
-    WJOB_KILL_PREEMPT = 2
+    WJOB_KILL_PREEMPT = 2,
+    WJOB_KILL_MIGRATE = 3   // SIGTERM first; jobrun SIGKILLs after MIGRATE_GRACE_SEC (Section 14)
 } wjob_kill_reason_t;
 
 typedef struct {

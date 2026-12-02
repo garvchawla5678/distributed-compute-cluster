@@ -290,6 +290,7 @@ static int serve(int fd, int worker_id, int is_root) {
                     break;
                 }
                 free(payload);
+                ctl_take_checkpoint(js.job_id, &js.ckpt, &js.ckpt_len);
 
                 unsigned char *bin = NULL;
                 size_t binlen = 0;
@@ -375,6 +376,10 @@ static int serve(int fd, int worker_id, int is_root) {
                 }
                 break;
             }
+            case MSG_CHECKPOINT:            // arrives right before its job's MSG_ASSIGN_JOB 
+                ctl_stash_checkpoint(payload, len);
+                free(payload);
+                break;
             default:
                 free(payload);
                 break;

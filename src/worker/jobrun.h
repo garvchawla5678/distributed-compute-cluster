@@ -17,6 +17,8 @@ typedef struct {
     char hash[HASH_HEX_LEN + 1];
     int argc;
     char **argv;
+    unsigned char *ckpt;   /* Section 14: checkpoint to restore before start (NULL = none) */
+    size_t ckpt_len;
 } job_spec_t;
 
 void jobrun_free_argv(job_spec_t *js);

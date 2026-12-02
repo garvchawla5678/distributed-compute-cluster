@@ -2,6 +2,7 @@
 #define WORKER_CONTROL_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 enum {
     CTL_EV_NONE = 0,
@@ -31,5 +32,8 @@ int ctl_wait(int timeout_ms);
 /* Next scheduler message: from the deferred queue first, otherwise a
  * blocking recv. Same return convention as recv_msg (0 = ok). */
 int ctl_next_msg(uint32_t *type, void **payload, uint32_t *len);
+
+void ctl_stash_checkpoint(const void *payload, uint32_t len);
+int ctl_take_checkpoint(int64_t job_id, unsigned char **buf, size_t *len);
 
 #endif

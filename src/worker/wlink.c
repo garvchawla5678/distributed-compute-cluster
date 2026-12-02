@@ -85,10 +85,11 @@ void wlink_job_start(int64_t job_id, pid_t pid, uint64_t ram_limit_mb) {
         j->pid = pid;
         j->ram_limit_mb = ram_limit_mb;
         if (j->kill_reason != WJOB_KILL_NONE && pid > 0) {
-            // Kill arrived right during fork(): terminate immediately.
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            log_line("WORKER", "Job %lld killed with SIGKILL (kill arrived during fork).", (long long)job_id);
+            // Kill arrived right during fork(): act on it now (migrate = SIGTERM, jobrun enforces the grace).
+            int sig = (j->kill_reason == WJOB_KILL_MIGRATE) ? SIGTERM : SIGKILL;
+            kill(-pid, sig);
+            kill(pid, sig);
+            log_line("WORKER", "Job %lld sent %s (kill arrived during fork).", (long long)job_id, sig == SIGTERM ? "SIGTERM" : "SIGKILL");
         }
     } else {
         slot = alloc_slot_locked();
@@ -139,12 +140,13 @@ int wlink_job_request_kill(int64_t job_id, wjob_kill_reason_t reason) {
     int slot = find_slot_locked(job_id);
     int rc = 0;
     if (slot >= 0) {
-        if (g_jobs[slot].kill_reason == WJOB_KILL_NONE) {
+        if (g_jobs[slot].kill_reason == WJOB_KILL_NONE || g_jobs[slot].kill_reason == WJOB_KILL_MIGRATE) {
             g_jobs[slot].kill_reason = reason;
         }
         if (g_jobs[slot].pid > 0) {
-            kill(-g_jobs[slot].pid, SIGKILL);   
-            kill(g_jobs[slot].pid, SIGKILL);
+            int sig = (g_jobs[slot].kill_reason == WJOB_KILL_MIGRATE) ? SIGTERM : SIGKILL;
+            kill(-g_jobs[slot].pid, sig);
+            kill(g_jobs[slot].pid, sig);
             rc = 1;
         } else {
             rc = 2; 

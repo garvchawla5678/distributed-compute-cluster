@@ -76,8 +76,11 @@ static void pend_push(uint32_t type, void *payload, uint32_t len) {
     g_tail = p;
 }
 
+static void stash_drop(int64_t job_id);
+
 void ctl_set_connection(int sched_fd, int worker_id) {
     pend_clear();
+    stash_drop(-1);
     g_fd = sched_fd;
     g_worker_id = worker_id;
     g_conn_lost = 0;
@@ -167,6 +170,62 @@ void ctl_service(void) {
     }
 }
 
+// Section 14: checkpoints the scheduler sent ahead of a job's MSG_ASSIGN_JOB.
+// Only the main thread touches this (serve + ctl_wait), so no lock.
+#define STASH_SLOTS 8
+static struct { int64_t job_id; unsigned char *buf; size_t len; } g_stash[STASH_SLOTS];
+static int g_stash_next = 0;
+
+static void stash_drop(int64_t job_id) {
+    for (int i = 0; i < STASH_SLOTS; i++) {
+        if (g_stash[i].buf && (job_id < 0 || g_stash[i].job_id == job_id)) {
+            free(g_stash[i].buf);
+            g_stash[i].buf = NULL;
+        }
+    }
+}
+
+void ctl_stash_checkpoint(const void *payload, uint32_t len) {
+    char t[32];
+    tag(t, sizeof t);
+    const char *p = payload;
+    const char *nl = p ? memchr(p, '\n', len) : NULL;
+    long long jid = 0;
+    unsigned seq = 0;
+    size_t clen = 0;
+    if (!nl || sscanf(p, "%lld %u %zu", &jid, &seq, &clen) != 3 || jid <= 0 ||
+        clen != len - (size_t)(nl + 1 - p) || clen > CHECKPOINT_MAX_BYTES) {
+        log_line(t, "Malformed checkpoint from scheduler; ignored.");
+        return;
+    }
+    unsigned char *copy = malloc(clen ? clen : 1);
+    if (!copy) return;
+    memcpy(copy, nl + 1, clen);
+    stash_drop(jid);                        /* a newer one replaces the older */
+    int slot = -1;
+    for (int i = 0; i < STASH_SLOTS && slot < 0; i++) if (!g_stash[i].buf) slot = i;
+    if (slot < 0) {                         /* full: evict round-robin (job never assigned) */
+        slot = g_stash_next;
+        g_stash_next = (g_stash_next + 1) % STASH_SLOTS;
+        free(g_stash[slot].buf);
+    }
+    g_stash[slot].job_id = jid;
+    g_stash[slot].buf = copy;
+    g_stash[slot].len = clen;
+}
+
+int ctl_take_checkpoint(int64_t job_id, unsigned char **buf, size_t *len) {
+    for (int i = 0; i < STASH_SLOTS; i++) {
+        if (g_stash[i].buf && g_stash[i].job_id == job_id) {
+            *buf = g_stash[i].buf;
+            *len = g_stash[i].len;
+            g_stash[i].buf = NULL;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // kill while busy
 
 static int64_t assign_job_id(const pend_t *p, int *transfer) {
@@ -204,15 +263,25 @@ static int cancel_pending_job(int64_t job_id, wjob_kill_reason_t reason, const c
         g_tail = NULL;                        
         for (pend_t *q = g_head; q; q = q->next) g_tail = q;
 
-        char res[160];
-        int rn = 0;
-        if (reason == WJOB_KILL_PREEMPT) {
-            log_line(t, "Job %lld preempted before it started (removed from local queue).", (long long)job_id);
-            rn = snprintf(res, sizeof res, "%lld PREEMPTED -1 Preempted by higher-priority job\n", (long long)job_id);
-        } else {
-            log_line(t, "Job %lld cancelled before it started (removed from local queue).", (long long)job_id);
-            rn = snprintf(res, sizeof res, "%lld CANCELLED -1 Cancelled before start\n", (long long)job_id);
+        stash_drop(job_id);                   /* its checkpoint (if any) won't be used here */
+        for (pend_t **pp = &g_head; *pp; ) {  /* nor one still waiting in the queue */
+            pend_t *q = *pp;
+            if (q->type == MSG_CHECKPOINT && strtoll((const char *)q->payload, NULL, 10) == job_id) {
+                *pp = q->next;
+                free(q->payload);
+                free(q);
+            } else {
+                pp = &q->next;
+            }
         }
+        g_tail = NULL;
+        for (pend_t *q = g_head; q; q = q->next) g_tail = q;
+
+        static const char *const why[] = { "", "Cancelled before start", "Preempted by higher-priority job", "Migrated before start" };
+        static const job_result_t res_of[] = { RESULT_CANCELLED, RESULT_CANCELLED, RESULT_PREEMPTED, RESULT_MIGRATED };
+        char res[160];
+        int rn = snprintf(res, sizeof res, "%lld %s -1 %s\n", (long long)job_id, osn_result_name(res_of[reason]), why[reason]);
+        log_line(t, "Job %lld %s before it started (removed from local queue).", (long long)job_id, osn_result_name(res_of[reason]));
         if (rn > 0) ctl_send(MSG_JOB_RESULT, res, (uint32_t)rn);
         return 1;
     }
@@ -238,14 +307,15 @@ static int handle_incoming(uint32_t type, void *payload, uint32_t len) {
     int parsed = sscanf(kbuf, "%lld %31s", &jid_ll, reason_str);
     int64_t jid = (parsed >= 1) ? (int64_t)jid_ll : 0;
     wjob_kill_reason_t reason = WJOB_KILL_CANCEL;
-    if (parsed >= 2 && strcmp(reason_str, "PREEMPT") == 0) {
-        reason = WJOB_KILL_PREEMPT;
-    }
+    if (parsed >= 2 && strcmp(reason_str, "PREEMPT") == 0) reason = WJOB_KILL_PREEMPT;
+    if (parsed >= 2 && strcmp(reason_str, "MIGRATE") == 0) reason = WJOB_KILL_MIGRATE;
 
     if (jid > 0) {
         if (wlink_job_request_kill(jid, reason) > 0) {
-            log_line(t, "Job %lld killed with SIGKILL (%s).", (long long)jid,
-                     reason == WJOB_KILL_PREEMPT ? "preempted by higher-priority job" : "cancel requested by scheduler");
+            if (reason == WJOB_KILL_MIGRATE)
+                log_line(t, "Job %lld stopping for migration (SIGTERM; SIGKILL in %ds if still running).", (long long)jid, MIGRATE_GRACE_SEC);
+            else
+                log_line(t, "Job %lld killed with SIGKILL (%s).", (long long)jid, reason == WJOB_KILL_PREEMPT ? "preempted by higher-priority job" : "cancel requested by scheduler");
             return CTL_EV_NONE;
         }
         if (cancel_pending_job(jid, reason, t)) return CTL_EV_NONE;

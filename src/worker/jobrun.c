@@ -19,13 +19,18 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <limits.h>
+#include <dirent.h>
 
 #if defined(__APPLE__)
 #  include <libproc.h>
 #endif
 
 void jobrun_free_argv(job_spec_t *js) {
-    if (!js || !js->argv) return;
+    if (!js) return;
+    free(js->ckpt);
+    js->ckpt = NULL;
+    js->ckpt_len = 0;
+    if (!js->argv) return;
     for (int i = 0; i < js->argc; i++) free(js->argv[i]);
     free(js->argv);
     js->argv = NULL;
@@ -135,20 +140,138 @@ static int copy_file_to(const char *src_path, const char *dst_path, int *missing
 }
 
 static const char *kill_text(wjob_kill_reason_t wk) {
-    return wk == WJOB_KILL_PREEMPT ? "Preempted by higher-priority job" : "Cancelled by user (killed by worker)";
+    return wk == WJOB_KILL_PREEMPT ? "Preempted by higher-priority job" : wk == WJOB_KILL_MIGRATE ? "Migrated by request" : "Cancelled by user (killed by worker)";
+}
+
+static job_result_t kill_result(wjob_kill_reason_t wk) {
+    return wk == WJOB_KILL_PREEMPT ? RESULT_PREEMPTED : wk == WJOB_KILL_MIGRATE ? RESULT_MIGRATED : RESULT_CANCELLED;
+}
+
+// Section 14: checkpoints 
+
+typedef struct {        // what the watcher last saw of checkpoint/state
+    ino_t ino;
+    off_t size;
+    time_t mtime_s;
+    long mtime_ns;
+    unsigned seq;       // checkpoints sent for this run 
+} ckpt_watch_t;
+
+#if defined(__APPLE__)
+#  define ST_MTIME_NS(st) ((st).st_mtimespec.tv_nsec)
+#else
+#  define ST_MTIME_NS(st) ((st).st_mtim.tv_nsec)
+#endif
+
+// Delete every file in the checkpoint dir, then the dir itself
+static void remove_ckpt_dir(const char *ckdir) {
+    DIR *d = opendir(ckdir);
+    if (d) {
+        struct dirent *e;
+        while ((e = readdir(d)) != NULL) {
+            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+            char p[PATH_MAX];
+            snprintf(p, sizeof p, "%s/%s", ckdir, e->d_name);
+            unlink(p);
+        }
+        closedir(d);
+    }
+    rmdir(ckdir);
+}
+
+static void remove_job_dir(const char *jobdir) {
+    char ckdir[PATH_MAX];
+    snprintf(ckdir, sizeof ckdir, "%s/checkpoint", jobdir);
+    remove_ckpt_dir(ckdir);
+    rmdir(jobdir);
+}
+
+// Remember the current state file so the watcher only reports NEW checkpoints. 
+static void ckpt_note(const struct stat *st, ckpt_watch_t *cw) {
+    cw->ino = st->st_ino;
+    cw->size = st->st_size;
+    cw->mtime_s = st->st_mtime;
+    cw->mtime_ns = ST_MTIME_NS(*st);
+}
+
+static void ckpt_setup(const job_spec_t *js, const char *tag, const char *ckdir, ckpt_watch_t *cw) {
+    memset(cw, 0, sizeof *cw);
+    remove_ckpt_dir(ckdir);                 
+    if (mkdir(ckdir, 0755) != 0) {
+        log_line(tag, "Job %lld: cannot create %s: %s", (long long)js->job_id, ckdir, strerror(errno));
+        return;
+    }
+    if (!js->ckpt) return;
+
+    char tmp[PATH_MAX], dst[PATH_MAX];
+    snprintf(tmp, sizeof tmp, "%s/" CHECKPOINT_FILE ".restore", ckdir);
+    snprintf(dst, sizeof dst, "%s/" CHECKPOINT_FILE, ckdir);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0 || write_n(fd, js->ckpt, js->ckpt_len) != (ssize_t)js->ckpt_len || close(fd) != 0 ||
+        rename(tmp, dst) != 0) {
+        if (fd >= 0) close(fd);
+        unlink(tmp);
+        log_line(tag, "Job %lld: could not restore checkpoint: %s (job starts from scratch)",
+                 (long long)js->job_id, strerror(errno));
+        return;
+    }
+    struct stat st;
+    if (stat(dst, &st) == 0) ckpt_note(&st, cw);
+    log_line(tag, "Job %lld restored checkpoint (%zu bytes)", (long long)js->job_id, js->ckpt_len);
+}
+
+/* Called every poll (~500 ms) and once after the job exits: if "state" changed,
+ send it to the scheduler as MSG_CHECKPOINT. */
+static void ckpt_poll(int64_t job_id, const char *tag, const char *ckdir, ckpt_watch_t *cw) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s/" CHECKPOINT_FILE, ckdir);
+    struct stat st;
+    if (stat(path, &st) != 0) return;
+    if (st.st_ino == cw->ino && st.st_size == cw->size &&
+        st.st_mtime == cw->mtime_s && ST_MTIME_NS(st) == cw->mtime_ns) return;
+    ckpt_note(&st, cw);                     
+    if (st.st_size > CHECKPOINT_MAX_BYTES) {
+        log_line(tag, "Job %lld checkpoint too large (%lld bytes > %d); ignored.", (long long)job_id, (long long)st.st_size, CHECKPOINT_MAX_BYTES);
+        return;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    char hdr[64];
+    char *buf = malloc(sizeof hdr + CHECKPOINT_MAX_BYTES + 1);
+    if (!buf) { close(fd); return; }
+    char *data = buf + sizeof hdr;
+    size_t len = 0;
+    ssize_t r;
+    while (len <= CHECKPOINT_MAX_BYTES && (r = read(fd, data + len, CHECKPOINT_MAX_BYTES + 1 - len)) > 0) len += (size_t)r;
+    close(fd);
+    if (len > CHECKPOINT_MAX_BYTES) { free(buf); return; }   // grew while reading 
+
+    cw->seq++;
+    int hl = snprintf(hdr, sizeof hdr, "%lld %u %zu\n", (long long)job_id, cw->seq, len);
+    char *msg = data - hl;                  
+    memcpy(msg, hdr, (size_t)hl);
+    wlink_send(MSG_CHECKPOINT, msg, (uint32_t)(hl + (int)len));
+    free(buf);
+    log_line(tag, "Job %lld checkpoint #%u sent (%zu bytes)", (long long)job_id, cw->seq, len);
 }
 
 static int handle_pre_fork_kill(const job_spec_t *js, const char *tag, const char *jobdir, const char *binpath, int has_bin) {
     wjob_kill_reason_t wk = wlink_job_kill_reason(js->job_id);
     if (wk == WJOB_KILL_NONE) return 0;
 
-    int pre = (wk == WJOB_KILL_PREEMPT);
-    log_line(tag, "Job %lld %s (before fork; resources freed).", (long long)js->job_id, pre ? "PREEMPTED" : "CANCELLED");
-    send_result(js->job_id, pre ? RESULT_PREEMPTED : RESULT_CANCELLED, -1, kill_text(wk));
+    job_result_t res = kill_result(wk);
+    log_line(tag, "Job %lld %s (before fork; resources freed).", (long long)js->job_id, osn_result_name(res));
+    send_result(js->job_id, res, -1, kill_text(wk));
     wlink_job_end(js->job_id);
     if (has_bin && binpath[0] != '\0') unlink(binpath);
-    rmdir(jobdir);
+    remove_job_dir(jobdir);
     return 1;
+}
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size_t binary_len, const char *cached_path, int is_root, int worker_id) {
@@ -214,6 +337,10 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         }
         chmod(binpath, 0755);
     }
+    char ckdir[96];                 /* jobdir is < 64 bytes */
+    snprintf(ckdir, sizeof ckdir, "%s/checkpoint", jobdir);
+    ckpt_watch_t cw;
+    ckpt_setup(js, tag, ckdir, &cw);
 
     struct passwd pwd_buf;
     struct passwd *nobody = NULL;
@@ -227,12 +354,19 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 log_line(tag, "Job %lld: chown(jobdir) failed: %s", (long long)js->job_id, strerror(errno));
             if (js->transfer != 0 && chown(binpath, nobody->pw_uid, nobody->pw_gid) != 0)
                 log_line(tag, "Job %lld: chown(binary) failed: %s", (long long)js->job_id, strerror(errno));
+            /* the job (as nobody) must be able to write + rename inside its checkpoint dir */
+            char ckstate[PATH_MAX];
+            snprintf(ckstate, sizeof ckstate, "%s/" CHECKPOINT_FILE, ckdir);
+            if (chown(ckdir, nobody->pw_uid, nobody->pw_gid) != 0)
+                log_line(tag, "Job %lld: chown(checkpoint dir) failed: %s", (long long)js->job_id, strerror(errno));
+            if (js->ckpt && chown(ckstate, nobody->pw_uid, nobody->pw_gid) != 0)
+                log_line(tag, "Job %lld: chown(checkpoint) failed: %s", (long long)js->job_id, strerror(errno));
         } else {
             log_line(tag, "Job %lld: user 'nobody' not found; cannot drop privileges, NOT running job.", (long long)js->job_id);
             send_result(js->job_id, RESULT_FAILED, 1, "Privilege drop failed (no 'nobody' user)");
             wlink_job_end(js->job_id);
             if (js->transfer != 0) unlink(binpath);
-            rmdir(jobdir);
+            remove_job_dir(jobdir);
             return -1;
         }
     } else {
@@ -248,7 +382,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
         send_result(js->job_id, RESULT_FAILED, 1, "Worker fork() failed");
         wlink_job_end(js->job_id);
         if (js->transfer != 0) unlink(binpath);
-        rmdir(jobdir);
+        remove_job_dir(jobdir);
         return -1;
     }
 
@@ -263,6 +397,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         /* Step 1: working directory (already created); chdir into it. */
         if (chdir(jobdir) != 0) _exit(127);
+        setenv(CHECKPOINT_ENV, ckdir, 1);
 
         int out = open("output.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (out < 0) _exit(127);
@@ -317,6 +452,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
     wjob_kill_reason_t req_kill = WJOB_KILL_NONE;
     const char *kill_reason = NULL;
     char timeout_reason[64];        /* per-thread: several jobs run at once */
+    long long migrate_seen_ms = 0;  /* when we first saw a MIGRATE request (SIGTERM already sent) */
 
     for (;;) {
         int status;
@@ -325,6 +461,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
             /* Final flush of output. */
             if (logfd < 0) logfd = open(logpath, O_RDONLY);
             if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
+            ckpt_poll(js->job_id, tag, ckdir, &cw);
 
             job_result_t outcome = RESULT_FAILED;
             int code = 1;
@@ -335,8 +472,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
                 kill_reason = kill_text(req_kill);
 
             if (req_kill != WJOB_KILL_NONE || killed_by_us) {
-                outcome = req_kill == WJOB_KILL_PREEMPT ? RESULT_PREEMPTED
-                        : req_kill == WJOB_KILL_CANCEL  ? RESULT_CANCELLED : RESULT_FAILED;
+                outcome = req_kill != WJOB_KILL_NONE ? kill_result(req_kill) : RESULT_FAILED;
                 snprintf(diag, sizeof diag, "%s", kill_reason);
                 code = -1;
             } else if (WIFEXITED(status)) {
@@ -363,10 +499,8 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
             if (outcome == RESULT_COMPLETED)
                 log_line(tag, "Job %lld COMPLETED. %s", (long long)js->job_id, diag);
-            else if (outcome == RESULT_CANCELLED)
-                log_line(tag, "Job %lld CANCELLED (killed and reaped; resources freed).", (long long)js->job_id);
-            else if (outcome == RESULT_PREEMPTED)
-                log_line(tag, "Job %lld PREEMPTED (killed and reaped; resources freed).", (long long)js->job_id);
+            else if (outcome != RESULT_FAILED)      /* CANCELLED / PREEMPTED / MIGRATED */
+                log_line(tag, "Job %lld %s (%s and reaped; resources freed).", (long long)js->job_id, osn_result_name(outcome), outcome == RESULT_MIGRATED ? "stopped" : "killed");
             else
                 log_line(tag, "Job %lld FAILED. Diagnosis: %s", (long long)js->job_id, diag);
 
@@ -381,6 +515,7 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         if (logfd < 0) logfd = open(logpath, O_RDONLY);
         if (logfd >= 0) drain_output(js->job_id, logfd, &pos);
+        ckpt_poll(js->job_id, tag, ckdir, &cw);
 
         uint64_t rss_kb = 0; double cpu_sec = 0.0; unsigned long faults = 0;
         if (telem_sample(pid, &rss_kb, &cpu_sec, &faults) == 0)
@@ -388,7 +523,18 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
         if (!killed_by_us) {
             wjob_kill_reason_t wk = wlink_job_kill_reason(js->job_id);
-            if (wk != WJOB_KILL_NONE) {
+            if (wk == WJOB_KILL_MIGRATE) {
+                if (!migrate_seen_ms) {
+                    migrate_seen_ms = mono_ms();
+                } else if (mono_ms() - migrate_seen_ms >= MIGRATE_GRACE_SEC * 1000LL) {
+                    kill(-pid, SIGKILL);
+                    kill(pid, SIGKILL);
+                    killed_by_us = 1;
+                    req_kill = wk;
+                    kill_reason = kill_text(wk);
+                    log_line(tag, "Job %lld still running: SIGKILL after %ds migration grace.", (long long)js->job_id, MIGRATE_GRACE_SEC);
+                }
+            } else if (wk != WJOB_KILL_NONE) {
                 kill(-pid, SIGKILL);
                 kill(pid, SIGKILL);
                 killed_by_us = 1;
@@ -428,6 +574,6 @@ int jobrun_execute(const job_spec_t *js, const unsigned char *binary_bytes, size
 
     unlink(logpath);
     if (js->transfer != 0) unlink(binpath);
-    rmdir(jobdir);
+    remove_job_dir(jobdir);
     return 0;
 }
