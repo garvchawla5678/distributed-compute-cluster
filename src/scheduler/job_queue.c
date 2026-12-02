@@ -184,7 +184,6 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
     snprintf(job->cmd, sizeof job->cmd, "%s", sp->cmd ? sp->cmd : "");
     job->group_id = sp->group_id > 0 ? sp->group_id : 0;
     job->preemptible = sp->preemptible ? 1 : 0;
-    /* Section 13: identify the program by content, computed before taking the lock. */
     if (sp->transfer && sp->src_path && *sp->src_path) {
         if (hash_file_hex(sp->src_path, job->binary_hash, NULL) != 0) {
             snprintf(info, info_sz, "Could not read binary '%s'.", sp->src_path);
@@ -200,7 +199,6 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
 
     pthread_mutex_lock(&g_state_mutex);
 
-    /* Section 8: resolve dependencies against the table as it is RIGHT NOW. */
     if (resolve_deps_locked(sp->depends_on, &job->deps, &job->ndeps, info, info_sz) != 0) {
         pthread_mutex_unlock(&g_state_mutex);
         free(job);
@@ -294,6 +292,17 @@ size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz) {
         }
         if (j->group_id > 0) APPEND("Group: %d\n", j->group_id);
         if (j->preemptible) APPEND("Preemptible: yes\n");
+        if (j->ckpt_seq > 0) {
+            struct timespec now;
+            timespec_now(&now);
+            double elapsed = (double)(now.tv_sec - j->ckpt_at.tv_sec)
+                           + (double)(now.tv_nsec - j->ckpt_at.tv_nsec) / 1e9;
+            if (elapsed < 0.0) elapsed = 0.0;
+            APPEND("Checkpoint: #%u, %zu bytes, %lds ago\n",
+                   j->ckpt_seq, j->ckpt_len, (long)elapsed);
+        } else {
+            APPEND("Checkpoint: none\n");
+        }
         if (j->diagnosis[0] && j->state != JOB_COMPLETED && j->state != JOB_RUNNING &&
             j->state != JOB_QUEUED && j->state != JOB_WAITING)
             APPEND("Reason: %s\n", j->diagnosis);
@@ -505,7 +514,12 @@ int jq_release_preemption_hold_locked(uint64_t p1_job_id) {
     if (p1_job_id == 0) return 0;
     int released = 0;
     sched_job_t *p1 = jq_find_locked(p1_job_id);
-    if (p1) p1->preempt_target_worker = 0;
+    if (p1) {
+        p1->preempt_target_worker = 0;
+        if (jq_state_is_terminal(p1->state) && !p1->release_pending) {
+            jq_free_ckpt_locked(p1);
+        }
+    }
     for (size_t i = 0; i < g_jq.job_count; i++) {
         sched_job_t *j = g_jq.jobs[i];
         if (!j) continue;
@@ -542,5 +556,48 @@ int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
     if (worker_id) *worker_id = job->worker_id;
     if (username && user_sz > 0) snprintf(username, user_sz, "%s", job->username);
     pthread_mutex_unlock(&g_state_mutex);
+    return 0;
+}
+
+void jq_free_ckpt_locked(sched_job_t *job) {
+    if (!job) return;
+    free(job->ckpt);
+    job->ckpt = NULL;
+}
+
+int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
+                               char *err, size_t errsz) {
+    if (err && errsz > 0) err[0] = '\0';
+    sched_job_t *job = jq_find_locked(jid);
+    if (!job) {
+        if (err && errsz > 0) {
+            snprintf(err, errsz, "Job %llu does not exist.\n", (unsigned long long)jid);
+        }
+        return -1;
+    }
+    if (job->state != JOB_RUNNING) {
+        if (err && errsz > 0) {
+            snprintf(err, errsz, "Job %llu is not RUNNING (state %s).\n",
+                     (unsigned long long)jid, osn_job_state_name(job->state));
+        }
+        return -1;
+    }
+    if (job->migrate_pending) {
+        if (err && errsz > 0) {
+            snprintf(err, errsz, "Job %llu is already being migrated.\n",
+                     (unsigned long long)jid);
+        }
+        return -1;
+    }
+    if (job->preempt_pending) {
+        if (err && errsz > 0) {
+            snprintf(err, errsz, "Job %llu is already being preempted.\n",
+                     (unsigned long long)jid);
+        }
+        return -1;
+    }
+    job->migrate_pending = 1;
+    if (worker_id) *worker_id = job->worker_id;
+    if (seq) *seq = job->ckpt_seq;
     return 0;
 }
