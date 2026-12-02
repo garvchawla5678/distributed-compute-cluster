@@ -370,6 +370,8 @@ static void handle_message(uint32_t type, const char *p, uint32_t len) {
         case MSG_OK:
             if (len > 0) {
                 async_nl();
+                // Section 14: the scheduler's migrate reply gets the spec's "[Client] " prefix.
+                if (len >= 10 && !memcmp(p, "Migrating ", 10)) printf("[Client] ");
                 printf("%.*s", (int)len, p);
                 if (p[len - 1] != '\n') fputc('\n', stdout);
                 prompt();
@@ -620,6 +622,18 @@ static int handle_command(int fd, char *line) {
             printf("crons: failed to send request.\n");
             prompt();
         }
+    } else if (!strcmp(tok[0], "migrate")) {         // Section 14
+        int job = (ntok == 2) ? parse_job_id(tok[1]) : -1;
+        if (job < 0) { printf("usage: migrate <job_id>\n"); prompt(); }
+        else {
+            char req[32];
+            int n = snprintf(req, sizeof req, "%d\n", job);
+            if (send_msg(fd, MSG_MIGRATE, req, (uint32_t)n) != 0) {
+                printf("migrate: failed to send request.\n");
+                prompt();
+            }
+            // Reply (MSG_OK / MSG_ERROR) and the [Event] lines arrive asynchronously.
+        }
     } else if (!strcmp(tok[0], "cancel-cron")) {     // Section 12
         int tid = (ntok == 2) ? parse_job_id(tok[1]) : -1;
         if (tid < 0) { printf("usage: cancel-cron <template_id>\n"); prompt(); }
@@ -639,7 +653,8 @@ static int handle_command(int fd, char *line) {
                "         [-group <id>]         put the job in a group\n"
                "         [-preemptible]        may be killed to make room for a priority-1 job\n"
                "         [-every <sec>]        recurring: register a template, a new copy every <sec>\n"
-               "  status <job_id>                job state, worker, live usage\n"
+               "  status <job_id>                job state, worker, live usage, latest checkpoint\n"
+               "  migrate <job_id>               move a RUNNING job to another worker (resumes from its checkpoint)\n"
                "  logs <job_id> [-f]             print output (-f: follow live, Ctrl+C to stop)\n"
                "  cancel <job_id>                cancel a queued or running job\n"
                "  crons                          list recurring-job templates\n"
