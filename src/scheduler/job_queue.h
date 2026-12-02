@@ -38,12 +38,8 @@ typedef struct {
     int max_attempts;
     char diagnosis[256];
 
-    /* 5C: set when a RUNNING job was cancelled and MSG_KILL_JOB was sent.
-     * Its cores/RAM/GPU stay reserved on worker_id until the worker confirms
-     * the SIGKILL+waitpid with a MSG_JOB_RESULT, then they are released. */
     int release_pending;
 
-    /* Section 8: dependencies and groups. */
     int group_id;          /* -group <id>; 0 = not in a group */
     uint64_t *deps;        /* job ids this job waits for (g<id> already expanded) */
     int ndeps;
@@ -51,6 +47,13 @@ typedef struct {
     char *log_buf;
     size_t log_len;
     size_t log_cap;
+
+    char *ckpt;                  /* latest checkpoint bytes (at most CHECKPOINT_MAX_BYTES) */
+    size_t ckpt_len;
+    uint32_t ckpt_seq;           /* scheduler-counted checkpoints received for this job */
+    struct timespec ckpt_at;     /* CLOCK_MONOTONIC timestamp of latest checkpoint */
+    int migrate_pending;         /* 1 while MIGRATE kill sent, awaiting MIGRATED result */
+    int migrated_from;           /* worker_id to skip on next placement (fallback if none) */
 } sched_job_t;
 
 void jq_init(void);
@@ -71,8 +74,7 @@ typedef struct {
     const char *depends_on;    /* raw "1,2,g3" from -depends-on, or NULL */
 } submit_spec_t;
 
-/* Submit a job (Section 8 deps/groups). Caller must NOT hold g_state_mutex.
- * Enforces QUEUE_CAPACITY on QUEUED jobs; transfer=1 binaries are hashed (Section 13).
+/* * Enforces QUEUE_CAPACITY on QUEUED jobs; transfer=1 binaries are hashed (Section 13).
  * On SUBMIT_OK: *out_state is QUEUED, WAITING or CANCELLED (a dependency had
  * already failed) and `info` holds the dep list / cancel reason.
  * On SUBMIT_BAD_REQUEST: `info` holds a human-readable reason. */
@@ -82,8 +84,7 @@ submit_result_t jq_submit_ex(const submit_spec_t *spec, uint64_t *out_job_id,
 /* Number of jobs ever created (ids are 1..count). Caller MUST hold g_state_mutex. */
 size_t jq_job_count_locked(void);
 
-/* Section 8: 1 = every dependency COMPLETED, 0 = still waiting,
- * -1 = a dependency FAILED / FAILED_PERMANENT / CANCELLED (*bad_id set).
+/** -1 = a dependency FAILED / FAILED_PERMANENT / CANCELLED (*bad_id set).
  * Caller MUST hold g_state_mutex. */
 int jq_dep_verdict_locked(const sched_job_t *job, uint64_t *bad_id);
 
@@ -104,23 +105,17 @@ int jq_effective_prio(const sched_job_t *j, struct timespec now);
 /* Sort the queued job list according to algo. Caller MUST hold g_state_mutex. */
 void jq_sort_queued_locked(sched_algo_t algo, struct timespec now);
 
-/* Queued array accessors (caller MUST hold g_state_mutex). */
 size_t jq_queued_count_locked(void);
 uint64_t jq_queued_id_at_locked(size_t idx);
 void jq_remove_queued_at_locked(size_t idx);
 
-/* Remove job_id from the QUEUED list if present (5C cancel). Caller MUST hold g_state_mutex. */
 void jq_remove_queued_id_locked(uint64_t job_id);
 
-/* Sum of cores held by `username`'s currently RUNNING jobs (Section 11).
- * Caller MUST hold g_state_mutex. */
 int jq_user_running_cores_locked(const char *username);
 
 int jq_quota_should_skip_locked(size_t idx, int cluster_cores,
                                 uint64_t *out_rival_id,
                                 char *out_rival_user, size_t rsz);
-
-/* Append to a job's rolling 64 KiB log buffer; caller MUST hold g_state_mutex. */
 void jq_append_log_locked(uint64_t job_id, const char *data, size_t len);
 
 /* 1 if the state is final (no more output / no follow). */
@@ -137,5 +132,11 @@ sched_job_t *jq_at_locked(size_t i);
 /* Snapshot job status fields for MSG_STATUS_RESP. Returns 0 if found, -1 if not. */
 int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
                   char *username, size_t user_sz);
+
+
+void jq_free_ckpt_locked(sched_job_t *job);
+
+int sched_begin_migrate_locked(uint64_t jid, int *worker_id, uint32_t *seq,
+                               char *err, size_t errsz);
 
 #endif

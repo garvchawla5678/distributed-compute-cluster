@@ -178,14 +178,6 @@ static void wt_effective_free_locked(const sched_worker_t *w, uint64_t for_job_i
     if (out_r) *out_r = r;
     if (out_g) *out_g = g;
 }
-
-/* Returns non-zero if `cand` is strictly preferred over `curr` per
- * Section 13 + 4D + Order of Scheduling Decisions step 4:
- *   (a) Idle (0 running jobs) over busy
- *   (b) Binary already cached over not cached (within idle/busy group)
- *   (c) Lowest CPU load (Section 4D)
- *   (d) Fewest running jobs (Section 4D)
- *   (e) Most free cores, then lowest worker_id (deterministic tiebreak) */
 static int is_better_worker(const sched_worker_t *cand, const sched_worker_t *curr,
                             int cand_cached, int curr_cached) {
     int cand_idle = (cand->running_jobs == 0);
@@ -206,17 +198,16 @@ static int is_better_worker(const sched_worker_t *cand, const sched_worker_t *cu
     return cand->worker_id < curr->worker_id;
 }
 
-int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
-                               uint64_t for_job_id, const char *binary_hash,
-                               char *reason, size_t rsz) {
-    char norm_hash[HASH_HEX_LEN + 1];
-    const char *hash_key = (normalize_hash_hex(binary_hash, norm_hash) == 0) ? norm_hash : NULL;
-
+static int find_best_worker_pass_locked(int cores, uint64_t ram_mb, int gpu,
+                                        uint64_t for_job_id, const char *hash_key,
+                                        int exclude_worker_id,
+                                        char *reason, size_t rsz) {
     int best = -1;
     int best_cached = 0;
     for (int i = 0; i < MAX_WORKERS; i++) {
         sched_worker_t *w = &g_workers[i];
         if (!w->in_use || !w->ready || w->state != WORKER_ALIVE) continue;
+        if (exclude_worker_id > 0 && w->worker_id == exclude_worker_id) continue;
         int eff_c = 0, eff_g = 0;
         uint64_t eff_r = 0;
         wt_effective_free_locked(w, for_job_id, &eff_c, &eff_r, &eff_g);
@@ -237,6 +228,7 @@ int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
             if (i == best) continue;
             sched_worker_t *w = &g_workers[i];
             if (!w->in_use || !w->ready || w->state != WORKER_ALIVE) continue;
+            if (exclude_worker_id > 0 && w->worker_id == exclude_worker_id) continue;
             int eff_c = 0, eff_g = 0;
             uint64_t eff_r = 0;
             wt_effective_free_locked(w, for_job_id, &eff_c, &eff_r, &eff_g);
@@ -287,6 +279,24 @@ int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
     return best;
 }
 
+int wt_find_best_worker_locked(int cores, uint64_t ram_mb, int gpu,
+                               uint64_t for_job_id, const char *binary_hash,
+                               char *reason, size_t rsz) {
+    char norm_hash[HASH_HEX_LEN + 1];
+    const char *hash_key = (normalize_hash_hex(binary_hash, norm_hash) == 0) ? norm_hash : NULL;
+
+    const sched_job_t *job = for_job_id ? jq_find_locked(for_job_id) : NULL;
+    int exclude_wid = (job && job->migrated_from > 0) ? job->migrated_from : 0;
+
+    int best = find_best_worker_pass_locked(cores, ram_mb, gpu, for_job_id, hash_key,
+                                            exclude_wid, reason, rsz);
+    if (best < 0 && exclude_wid > 0) {
+        best = find_best_worker_pass_locked(cores, ram_mb, gpu, for_job_id, hash_key,
+                                            0, reason, rsz);
+    }
+    return best;
+}
+
 typedef struct {
     uint64_t job_id;
     int prio;
@@ -305,34 +315,16 @@ static int cmp_preempt_cand(const void *a, const void *b) {
     return 0;
 }
 
-int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
-                                 int gpu, int p1_preemptible,
-                                 int *out_worker_id,
-                                 uint64_t *out_victim_ids,
-                                 int *out_victim_prios,
-                                 int *out_nvictims,
-                                 int max_victims) {
-    sched_job_t *p1 = jq_find_locked(p1_job_id);
-    if (!p1 || p1->state != JOB_QUEUED || p1->prio != 1 || max_victims < 1) return 0;
-
+static int prepare_preemption_pass_locked(sched_job_t *p1, int cores, uint64_t ram_mb,
+                                        int gpu, int p1_preemptible,
+                                        int exclude_worker_id,
+                                        int *out_worker_id,
+                                        uint64_t *out_victim_ids,
+                                        int *out_victim_prios,
+                                        int *out_nvictims,
+                                        int max_victims) {
+    uint64_t p1_job_id = p1->job_id;
     size_t total_jobs = jq_job_count_locked();
-
-    /* Guard: if p1 already has kills in flight on an ALIVE worker, wait for them
-     * rather than preempting additional victims. */
-    for (size_t k = 0; k < total_jobs; k++) {
-        const sched_job_t *j = jq_at_locked(k);
-        if (!j || j->state != JOB_RUNNING || !j->preempt_pending ||
-            j->preempt_hold_for != p1_job_id) {
-            continue;
-        }
-        for (int wi = 0; wi < MAX_WORKERS; wi++) {
-            const sched_worker_t *w = &g_workers[wi];
-            if (w->in_use && w->ready && w->state == WORKER_ALIVE &&
-                w->worker_id == j->worker_id) {
-                return 0;
-            }
-        }
-    }
 
     int best_slot = -1;
     int best_wid = -1;
@@ -344,6 +336,7 @@ int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
     for (int i = 0; i < MAX_WORKERS; i++) {
         sched_worker_t *w = &g_workers[i];
         if (!w->in_use || !w->ready || w->state != WORKER_ALIVE) continue;
+        if (exclude_worker_id > 0 && w->worker_id == exclude_worker_id) continue;
         if (w->total_cores < cores || w->total_ram_mb < ram_mb || w->total_gpu < gpu) {
             continue;
         }
@@ -359,7 +352,7 @@ int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
         for (size_t k = 0; k < total_jobs; k++) {
             const sched_job_t *v = jq_at_locked(k);
             if (!v || v->state != JOB_RUNNING || v->worker_id != w->worker_id) continue;
-            if (!v->preemptible || v->preempt_pending || v->release_pending) continue;
+            if (!v->preemptible || v->preempt_pending || v->release_pending || v->migrate_pending) continue;
             if (v->prio <= 1 && p1_preemptible) continue; /* avoid equal-prio ping-pong */
 
             if (ncands >= cap) {
@@ -459,9 +452,53 @@ int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
     return 1;
 }
 
+int wt_prepare_preemption_locked(uint64_t p1_job_id, int cores, uint64_t ram_mb,
+                                 int gpu, int p1_preemptible,
+                                 int *out_worker_id,
+                                 uint64_t *out_victim_ids,
+                                 int *out_victim_prios,
+                                 int *out_nvictims,
+                                 int max_victims) {
+    sched_job_t *p1 = jq_find_locked(p1_job_id);
+    if (!p1 || p1->state != JOB_QUEUED || p1->prio != 1 || max_victims < 1) return 0;
+
+    size_t total_jobs = jq_job_count_locked();
+
+    /* Guard: if p1 already has kills in flight on an ALIVE worker, wait for them
+     * rather than preempting additional victims. */
+    for (size_t k = 0; k < total_jobs; k++) {
+        const sched_job_t *j = jq_at_locked(k);
+        if (!j || j->state != JOB_RUNNING || !j->preempt_pending ||
+            j->preempt_hold_for != p1_job_id) {
+            continue;
+        }
+        for (int wi = 0; wi < MAX_WORKERS; wi++) {
+            const sched_worker_t *w = &g_workers[wi];
+            if (w->in_use && w->ready && w->state == WORKER_ALIVE &&
+                w->worker_id == j->worker_id) {
+                return 0;
+            }
+        }
+    }
+
+    int exclude_wid = (p1->migrated_from > 0) ? p1->migrated_from : 0;
+    if (prepare_preemption_pass_locked(p1, cores, ram_mb, gpu, p1_preemptible,
+                                       exclude_wid, out_worker_id, out_victim_ids,
+                                       out_victim_prios, out_nvictims, max_victims)) {
+        return 1;
+    }
+    if (exclude_wid > 0) {
+        return prepare_preemption_pass_locked(p1, cores, ram_mb, gpu, p1_preemptible,
+                                              0, out_worker_id, out_victim_ids,
+                                              out_victim_prios, out_nvictims, max_victims);
+    }
+    return 0;
+}
+
 int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
                 size_t assign_len, uint64_t job_id,
-                const unsigned char *bin, size_t bin_len) {
+                const unsigned char *bin, size_t bin_len,
+                const char *ckpt, size_t ckpt_len, uint32_t ckpt_seq) {
     if (slot_idx < 0 || slot_idx >= MAX_WORKERS) return -1;
     sched_worker_t *w = &g_workers[slot_idx];
 
@@ -471,7 +508,27 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
         return -1;
     }
 
-    int rc = send_msg(w->fd, MSG_ASSIGN_JOB, assign_msg, (uint32_t)assign_len);
+    int rc = 0;
+    if (ckpt != NULL && ckpt_len > 0) {
+        char chdr[64];
+        int chlen = snprintf(chdr, sizeof chdr, "%llu %u %zu\n",
+                             (unsigned long long)job_id, ckpt_seq, ckpt_len);
+        size_t ctotal = (chlen > 0) ? (size_t)chlen + ckpt_len : 0;
+        unsigned char *cmsg = ctotal ? malloc(ctotal) : NULL;
+        if (!cmsg || chlen <= 0) {
+            free(cmsg);
+            pthread_mutex_unlock(&w->send_mutex);
+            return -1;
+        }
+        memcpy(cmsg, chdr, (size_t)chlen);
+        memcpy(cmsg + chlen, ckpt, ckpt_len);
+        rc = send_msg(w->fd, MSG_CHECKPOINT, cmsg, (uint32_t)ctotal);
+        free(cmsg);
+    }
+
+    if (rc == 0) {
+        rc = send_msg(w->fd, MSG_ASSIGN_JOB, assign_msg, (uint32_t)assign_len);
+    }
     if (rc == 0 && bin != NULL) {
         char hdr[32];
         int hlen = snprintf(hdr, sizeof hdr, "%llu\n", (unsigned long long)job_id);
@@ -491,7 +548,7 @@ int wt_send_job(int slot_idx, int worker_id, const char *assign_msg,
     return rc;
 }
 
-static int send_kill_internal(int worker_id, uint64_t job_id, int reason_preempt) {
+static int send_kill_internal(int worker_id, uint64_t job_id, const char *reason) {
     int slot = -1;
     pthread_mutex_lock(&g_state_mutex);
     for (int i = 0; i < MAX_WORKERS; i++)
@@ -499,10 +556,11 @@ static int send_kill_internal(int worker_id, uint64_t job_id, int reason_preempt
     pthread_mutex_unlock(&g_state_mutex);
     if (slot < 0) return -1;
 
-    char msg[48];
-    int n = snprintf(msg, sizeof msg, "%llu%s\n",
+    char msg[64];
+    int n = snprintf(msg, sizeof msg, "%llu%s%s\n",
                      (unsigned long long)job_id,
-                     reason_preempt ? " PREEMPT" : "");
+                     reason ? " " : "",
+                     reason ? reason : "");
 
     sched_worker_t *w = &g_workers[slot];
     int rc = -1;
@@ -515,11 +573,15 @@ static int send_kill_internal(int worker_id, uint64_t job_id, int reason_preempt
 }
 
 int wt_send_kill(int worker_id, uint64_t job_id) {
-    return send_kill_internal(worker_id, job_id, 0);
+    return send_kill_internal(worker_id, job_id, NULL);
 }
 
 int wt_send_preempt(int worker_id, uint64_t job_id) {
-    return send_kill_internal(worker_id, job_id, 1);
+    return send_kill_internal(worker_id, job_id, "PREEMPT");
+}
+
+int wt_send_migrate(int worker_id, uint64_t job_id) {
+    return send_kill_internal(worker_id, job_id, "MIGRATE");
 }
 
 /* Give a job's cores/RAM/GPU back to its worker. Caller MUST hold g_state_mutex. */
@@ -603,9 +665,88 @@ static void handle_job_output_msg(const char *payload, uint32_t len) {
 
     size_t dlen = len - (hlen + 1);
     if (dlen > 0) {
-        /* Section 6: store in the 64 KiB ring buffer AND push to live followers
-         * atomically, so a client starting `logs -f` never misses/duplicates bytes. */
         ct_append_and_forward(job_id, payload, len);
+    }
+}
+
+static int parse_u64_strict(const char **p, uint64_t *out) {
+    const char *s = *p;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!isdigit((unsigned char)*s)) return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long val = strtoull(s, &end, 10);
+    if (errno != 0 || end == s) return -1;
+    *p = end;
+    *out = (uint64_t)val;
+    return 0;
+}
+
+static void handle_checkpoint_msg(int slot_idx, int worker_id,
+                                  const char *payload, uint32_t len) {
+    if (!payload || len == 0) return;
+    const char *nl = memchr(payload, '\n', len);
+    if (!nl) return;
+
+    size_t hdr_len = (size_t)(nl - payload);
+    if (hdr_len == 0 || hdr_len >= 127) return;
+
+    char hdr[128];
+    memcpy(hdr, payload, hdr_len);
+    hdr[hdr_len] = '\0';
+    if (hdr_len > 0 && hdr[hdr_len - 1] == '\r') hdr[hdr_len - 1] = '\0';
+
+    const char *p = hdr;
+    uint64_t jid = 0, wseq = 0, clen = 0;
+    if (parse_u64_strict(&p, &jid) != 0 || jid == 0 ||
+        parse_u64_strict(&p, &wseq) != 0 ||
+        parse_u64_strict(&p, &clen) != 0) {
+        return;
+    }
+    (void)wseq; /* worker-local counter; scheduler maintains authoritative count */
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '\0') return;
+
+    if (clen > CHECKPOINT_MAX_BYTES) {
+        log_line("SCHEDULER",
+                 "Worker %d checkpoint for Job %llu ignored (%llu bytes > %d max)",
+                 worker_id, (unsigned long long)jid,
+                 (unsigned long long)clen, CHECKPOINT_MAX_BYTES);
+        return;
+    }
+
+    size_t raw_off = (size_t)(nl - payload) + 1;
+    size_t raw_avail = (size_t)len - raw_off;
+    if ((size_t)clen != raw_avail) return;
+
+    char *nbuf = (clen > 0) ? malloc((size_t)clen) : NULL;
+    if (clen > 0 && !nbuf) return;
+    if (clen > 0) {
+        memcpy(nbuf, payload + raw_off, (size_t)clen);
+    }
+
+    int accepted = 0;
+    uint32_t seq_now = 0;
+    pthread_mutex_lock(&g_state_mutex);
+    sched_worker_t *w = wt_get_slot_locked(slot_idx);
+    sched_job_t *job = jq_find_locked(jid);
+    if (w && w->worker_id == worker_id && w->state != WORKER_DEAD &&
+        job && job->state == JOB_RUNNING && job->worker_id == worker_id) {
+        free(job->ckpt);
+        job->ckpt = nbuf;
+        job->ckpt_len = (size_t)clen;
+        job->ckpt_seq++;
+        seq_now = job->ckpt_seq;
+        clock_gettime(CLOCK_MONOTONIC, &job->ckpt_at);
+        accepted = 1;
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+
+    if (accepted) {
+        log_line("SCHEDULER", "Job %llu checkpoint #%u (%zu bytes) from Worker %d",
+                 (unsigned long long)jid, seq_now, (size_t)clen, worker_id);
+    } else {
+        free(nbuf);
     }
 }
 
@@ -632,14 +773,17 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
 
     int cancelled_by_worker = (strcmp(outcome_str, "CANCELLED") == 0);
     int preempted_by_worker = (strcmp(outcome_str, "PREEMPTED") == 0);
+    int migrated_by_worker = (strcmp(outcome_str, "MIGRATED") == 0);
 
     char owner[MAX_NAME] = "";
     int valid_transition = 0;
     int preempt_requeued = 0;
+    int migrated_requeued = 0;
     int cancel_confirmed = 0;
     int freed_cores = 0;
     unsigned long long freed_ram = 0;
     uint64_t preempt_holder_id = 0;
+    uint32_t migrated_ckpt_seq = 0;
 
     pthread_mutex_lock(&g_state_mutex);
     sched_job_t *job = jq_find_locked((uint64_t)jid);
@@ -650,19 +794,19 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
         snprintf(owner, sizeof owner, "%s", job->username);
         if (job->state == JOB_CANCELLED && job->release_pending &&
             job->worker_id == worker_id) {
-            /* 5C: worker has SIGKILLed + reaped the cancelled job (or it
-             * finished on its own just before the kill arrived). Either way
-             * the job stays CANCELLED; now its resources go back to the pool. */
             release_job_resources_locked(w, job);
             job->release_pending = 0;
             job->preempt_pending = 0;
             job->preempt_hold_for = 0;
+            job->migrate_pending = 0;
+            jq_free_ckpt_locked(job);
             freed_cores = job->cores;
             freed_ram = (unsigned long long)job->ram_mb;
             cancel_confirmed = 1;
         } else if (job->state == JOB_RUNNING && job->worker_id == worker_id) {
             release_job_resources_locked(w, job);
             job->preempt_pending = 0;
+            job->migrate_pending = 0;
             if (preempted_by_worker) {
                 /* Section 10: preemption is NOT a failure/attempt; preserve attempt
                  * and hold victim until its Priority-1 holder starts or disappears. */
@@ -673,21 +817,54 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
                 }
                 jq_requeue_locked(job->job_id);
                 preempt_requeued = 1;
+            } else if (migrated_by_worker) {
+                /* Section 14: migration is NOT a failure/attempt; exclude worker_id
+                 * on next placement (with fallback) and preserve checkpoint. */
+                job->preempt_hold_for = 0;
+                job->migrated_from = worker_id;
+                migrated_ckpt_seq = job->ckpt_seq;
+                jq_requeue_locked(job->job_id);
+                migrated_requeued = 1;
             } else {
                 job->preempt_hold_for = 0;
+                job->migrated_from = 0;
                 if (cancelled_by_worker) new_state = JOB_CANCELLED;
                 job->state = new_state;
                 snprintf(job->diagnosis, sizeof job->diagnosis, "%s", diag);
+                jq_free_ckpt_locked(job);
                 valid_transition = 1;
             }
         }
     }
-    pthread_cond_signal(&g_sched_cond);
+    if (!migrated_requeued && !preempt_requeued) {
+        pthread_cond_signal(&g_sched_cond);
+    }
     pthread_mutex_unlock(&g_state_mutex);
 
     if (cancel_confirmed) {
         log_line("SCHEDULER", "Job %llu kill confirmed by Worker %d (%s); freed %d cores, %lluMB",
                  jid, worker_id, *diag ? diag : outcome_str, freed_cores, freed_ram);
+    } else if (migrated_requeued) {
+        if (migrated_ckpt_seq > 0) {
+            log_line("SCHEDULER",
+                     "Job %llu RUNNING -> QUEUED (migrated off Worker %d, checkpoint #%u)",
+                     jid, worker_id, migrated_ckpt_seq);
+            char ev[256];
+            snprintf(ev, sizeof ev,
+                     "[Event] Job %llu stopped on Worker %d and moved back to QUEUED; it resumes from checkpoint #%u.\n",
+                     jid, worker_id, migrated_ckpt_seq);
+            ct_send_event(owner, ev);
+        } else {
+            log_line("SCHEDULER",
+                     "Job %llu RUNNING -> QUEUED (migrated off Worker %d, no checkpoint)",
+                     jid, worker_id);
+            char ev[256];
+            snprintf(ev, sizeof ev,
+                     "[Event] Job %llu stopped on Worker %d and moved back to QUEUED; it restarts from the beginning (no checkpoint yet).\n",
+                     jid, worker_id);
+            ct_send_event(owner, ev);
+        }
+        sched_wakeup();
     } else if (preempt_requeued) {
         log_line("SCHEDULER", "Job %llu RUNNING -> QUEUED (preempted on Worker %d for Job %llu)",
                  jid, worker_id, (unsigned long long)preempt_holder_id);
@@ -696,6 +873,7 @@ static void handle_job_result_msg(int slot_idx, int worker_id,
                  "[Event] Job %llu preempted on Worker %d and moved back to QUEUED.\n",
                  jid, worker_id);
         ct_send_event(owner, ev);
+        sched_wakeup();
     } else if (valid_transition && new_state == JOB_CANCELLED) {
         /* Worker reported a cancel we didn't initiate (shouldn't normally happen). */
         log_line("SCHEDULER", "Job %llu RUNNING -> CANCELLED on Worker %d (%s)",
@@ -860,11 +1038,13 @@ static void handle_cache_miss_msg(int slot_idx, int worker_id,
             release_job_resources_locked(w, job);
             job->release_pending = 0;
             job->preempt_pending = 0;
+            job->migrate_pending = 0;
+            jq_free_ckpt_locked(job);
             cancel_freed = 1;
         } else if (job->state == JOB_RUNNING) {
             release_job_resources_locked(w, job);
             job->preempt_pending = 0;
-            /* Section 13: missing cache triggers full resend, NOT a failed attempt. */
+            job->migrate_pending = 0;
             jq_requeue_locked(job->job_id);
             snprintf(owner, sizeof owner, "%s", job->username);
             requeued = 1;
@@ -917,17 +1097,18 @@ static void mark_worker_dead_locked(sched_worker_t *w, const char *reason,
         if (job->state == JOB_QUEUED && job->preempt_target_worker == w->worker_id) {
             jq_release_preemption_hold_locked(job->job_id);
         }
-        /* 5C: a cancelled job whose kill was never confirmed -- the worker is
-         * gone, so there is nothing left to release. */
         if (job->state == JOB_CANCELLED && job->release_pending &&
             job->worker_id == w->worker_id) {
             job->release_pending = 0;
             job->preempt_pending = 0;
+            job->migrate_pending = 0;
+            jq_free_ckpt_locked(job);
         }
         if (job->state != JOB_RUNNING || job->worker_id != w->worker_id) continue;
 
         job->preempt_pending = 0;
         job->preempt_hold_for = 0;
+        job->migrate_pending = 0;
         add_unique_owner(owners, out_nowners, owner_cap, job->username);
 
         if (*out_nrescued >= cap) {
@@ -952,6 +1133,7 @@ static void mark_worker_dead_locked(sched_worker_t *w, const char *reason,
             job->worker_id = -1;
             snprintf(job->diagnosis, sizeof job->diagnosis,
                      "Exceeded retry limit after worker %d %s", w->worker_id, reason);
+            jq_free_ckpt_locked(job);
             r->requeued = 0;
         }
     }
@@ -990,7 +1172,6 @@ static void emit_dead_worker_notifications(int worker_id, const char *reason,
     }
     free(rescued);
 
-    /* Section 8: a job that just went FAILED_PERMANENT breaks everything waiting on it. */
     if (nrescued > 0) deps_resolve();
 }
 
@@ -1006,7 +1187,7 @@ void wt_check_heartbeats(void) {
         int nrescued;
     } hb_event_t;
 
-    static hb_event_t events[MAX_WORKERS];  /* ~1 MB: too big for a macOS thread stack */
+    static hb_event_t events[MAX_WORKERS];  
     int nev = 0;
     int any_state_change = 0;
 
@@ -1092,8 +1273,6 @@ static void handle_worker_disconnect(int slot_idx, int worker_id) {
     pthread_mutex_lock(&g_state_mutex);
     sched_worker_t *w = wt_get_slot_locked(slot_idx);
     if (w && w->worker_id == worker_id && w->state == WORKER_DRAINING) {
-        /* Section 9: a DRAINING worker that leaves with nothing running is a
-         * graceful exit, not a failure -> remove it, rescue nothing. */
         int running_here = 0;
         for (uint64_t jid = 1; ; jid++) {
             sched_job_t *job = jq_find_locked(jid);
@@ -1200,6 +1379,9 @@ void handle_worker_session(int fd, int cores, uint64_t ram_mb, int gpu) {
                 break;
             case MSG_CACHE_MISS:
                 handle_cache_miss_msg(slot_idx, worker_id, (const char *)payload, len);
+                break;
+            case MSG_CHECKPOINT:
+                handle_checkpoint_msg(slot_idx, worker_id, (const char *)payload, len);
                 break;
             case MSG_WORKER_DRAIN: {
                 /* Section 9: stop matching this worker; it finishes what it has. */

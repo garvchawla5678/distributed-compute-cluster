@@ -200,6 +200,9 @@ typedef struct {
     int worker_slot;
     int worker_id;
     char reason[128];
+    char *ckpt;
+    size_t ckpt_len;
+    uint32_t ckpt_seq;
 } dispatch_plan_t;
 
 typedef struct {
@@ -256,11 +259,9 @@ static void *scheduler_loop_thread(void *arg) {
 
     pthread_mutex_lock(&g_state_mutex);
     while (g_running) {
-        /* Section 8 safety net: any path that finished a job without calling
-         * deps_resolve() itself is caught here. */
         pthread_mutex_unlock(&g_state_mutex);
         deps_resolve();
-        cron_tick();          /* Section 12: inject due cron copies (~once a second) */
+        cron_tick();         
         pthread_mutex_lock(&g_state_mutex);
 
         struct timespec now;
@@ -276,6 +277,9 @@ static void *scheduler_loop_thread(void *arg) {
             uint64_t jid = jq_queued_id_at_locked(idx);
             sched_job_t *job = jq_find_locked(jid);
             if (!job || job->state != JOB_QUEUED) {
+                if (job && jq_state_is_terminal(job->state) && !job->release_pending) {
+                    jq_free_ckpt_locked(job);
+                }
                 jq_remove_queued_at_locked(idx);
                 continue;
             }
@@ -375,6 +379,22 @@ static void *scheduler_loop_thread(void *arg) {
                 continue;
             }
 
+            /* Copy checkpoint bytes before mutating job/worker state so OOM never
+             * drops a checkpoint or dispatches a job without its saved state. */
+            char *ckpt_copy = NULL;
+            size_t ckpt_len_copy = 0;
+            uint32_t ckpt_seq_copy = 0;
+            if (job->ckpt && job->ckpt_len > 0) {
+                ckpt_copy = malloc(job->ckpt_len);
+                if (!ckpt_copy) {
+                    idx++;
+                    continue;
+                }
+                memcpy(ckpt_copy, job->ckpt, job->ckpt_len);
+                ckpt_len_copy = job->ckpt_len;
+                ckpt_seq_copy = job->ckpt_seq;
+            }
+
             /* Determine whether we need a full binary transfer (1), cache hit (2), or none (0). */
             int wire_transfer = 0;
             if (job->transfer) {
@@ -416,6 +436,9 @@ static void *scheduler_loop_thread(void *arg) {
             plan.worker_slot = wslot;
             plan.worker_id = w->worker_id;
             snprintf(plan.reason, sizeof plan.reason, "%s", reason);
+            plan.ckpt = ckpt_copy;
+            plan.ckpt_len = ckpt_len_copy;
+            plan.ckpt_seq = ckpt_seq_copy;
 
             /* Release g_state_mutex before disk/network I/O so status/nodes never block. */
             pthread_mutex_unlock(&g_state_mutex);
@@ -424,6 +447,8 @@ static void *scheduler_loop_thread(void *arg) {
             size_t bin_len = 0;
             if (plan.wire_transfer == 1) {
                 if (read_binary_file(plan.src_path, &bin, &bin_len) != 0) {
+                    free(plan.ckpt);
+                    plan.ckpt = NULL;
                     pthread_mutex_lock(&g_state_mutex);
                     sched_job_t *j2 = jq_find_locked(plan.job_id);
                     sched_worker_t *w2 = wt_get_slot_locked(plan.worker_slot);
@@ -437,12 +462,16 @@ static void *scheduler_loop_thread(void *arg) {
                     if (j2 && j2->state == JOB_RUNNING && j2->worker_id == plan.worker_id) {
                         j2->state = JOB_FAILED;
                         j2->worker_id = -1;
+                        j2->migrated_from = 0;
                         snprintf(j2->diagnosis, sizeof j2->diagnosis,
                                  "Scheduler could not read binary '%.180s'", plan.src_path);
+                        jq_free_ckpt_locked(j2);
                         failed = 1;
                     } else if (j2 && j2->state == JOB_CANCELLED && j2->release_pending &&
                                j2->worker_id == plan.worker_id) {
                         j2->release_pending = 0;   /* cancelled meanwhile; worker never got it */
+                        j2->migrated_from = 0;
+                        jq_free_ckpt_locked(j2);
                     }
                     if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
                         pthread_cond_signal(&g_sched_cond);
@@ -527,14 +556,20 @@ static void *scheduler_loop_thread(void *arg) {
             if (an > 0 && (size_t)an < sizeof assign) {
                 send_rc = wt_send_job(plan.worker_slot, plan.worker_id,
                                       assign, (size_t)an, plan.job_id,
-                                      bin, bin_len);
+                                      bin, bin_len,
+                                      plan.ckpt, plan.ckpt_len, plan.ckpt_seq);
             }
             free(bin);
+            free(plan.ckpt);
+            plan.ckpt = NULL;
 
             if (send_rc == 0) {
                 int rekill = 0;
                 pthread_mutex_lock(&g_state_mutex);
                 sched_job_t *jc = jq_find_locked(plan.job_id);
+                if (jc) {
+                    jc->migrated_from = 0;
+                }
                 if (jc && plan.has_hash) {
                     memcpy(jc->binary_hash, plan.binary_hash, sizeof jc->binary_hash);
                     jc->has_hash = 1;
@@ -553,6 +588,13 @@ static void *scheduler_loop_thread(void *arg) {
                     rekill = 1;
                 }
                 pthread_mutex_unlock(&g_state_mutex);
+
+                if (plan.ckpt_len > 0) {
+                    log_line("SCHEDULER",
+                             "Job %llu: sent checkpoint #%u (%zu bytes) -> Worker %d",
+                             (unsigned long long)plan.job_id, plan.ckpt_seq,
+                             plan.ckpt_len, plan.worker_id);
+                }
 
                 if (plan.wire_transfer == 1 && plan.has_hash) {
                     log_line("SCHEDULER",
@@ -586,6 +628,8 @@ static void *scheduler_loop_thread(void *arg) {
                 if (j2 && j2->state == JOB_CANCELLED && j2->release_pending &&
                     j2->worker_id == plan.worker_id) {
                     j2->release_pending = 0;
+                    j2->migrate_pending = 0;
+                    jq_free_ckpt_locked(j2);
                 }
                 if (jq_release_preemption_hold_locked(plan.job_id) > 0) {
                     pthread_cond_signal(&g_sched_cond);
