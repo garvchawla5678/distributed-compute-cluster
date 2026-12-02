@@ -49,7 +49,7 @@ static void send_output(int64_t job_id, const char *data, size_t len) {
 /* Sends the final MSG_JOB_RESULT line. */
 static void send_result(int64_t job_id, job_result_t outcome, int code_or_sig, const char *diagnosis) {
     char buf[512];
-    const char *word = outcome == RESULT_COMPLETED ? "COMPLETED" : outcome == RESULT_CANCELLED ? "CANCELLED" : outcome == RESULT_PREEMPTED ? "PREEMPTED" : "FAILED";
+    const char *word = osn_result_name(outcome);
     int n = snprintf(buf, sizeof buf, "%lld %s %d %s\n", (long long)job_id, word, code_or_sig, diagnosis ? diagnosis : "");
     if (n > 0) wlink_send(MSG_JOB_RESULT, buf, (uint32_t)n);
 }

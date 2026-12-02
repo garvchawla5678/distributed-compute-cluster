@@ -18,6 +18,12 @@
 #define DEFAULT_CACHE_DIR      "cache" 
 #define DEFAULT_CACHE_SIZE_MB  512    
 
+// Section 14
+#define CHECKPOINT_ENV         "OSN_CHECKPOINT_DIR"  // env var the worker sets for every job
+#define CHECKPOINT_FILE        "state"               // job writes tmp file, then rename()s to this
+#define CHECKPOINT_MAX_BYTES   (64 * 1024)           
+#define MIGRATE_GRACE_SEC      2                     // SIGTERM, then SIGKILL after this many seconds
+
 // job states
 typedef enum {
     JOB_QUEUED = 0,       // waiting for a worker with free resources        
@@ -68,6 +74,7 @@ typedef enum {
     MSG_CRONS_REQ         = 30,  // client -> scheduler: (empty) list crons (§12)
     MSG_CRONS_RESP        = 31,  // scheduler -> client: cron template lines (§12)
     MSG_CANCEL_CRON       = 32,  // client -> scheduler: "<template_id>\n" (§12)
+    MSG_MIGRATE           = 33,  // client -> scheduler: "<job_id>\n" -> MSG_OK | MSG_ERROR (§14)
 
     // asynchronous push to the submitting client
     MSG_EVENT             = 40,  // scheduler -> client: "[Event] ..." line 
@@ -82,6 +89,7 @@ typedef enum {
     MSG_WORKER_DRAIN      = 56,  // worker -> scheduler: (empty) "I am DRAINING" (Section 9)
     MSG_CACHE_INVENTORY   = 57,  // worker -> scheduler: "<count>\n<hash1>\n..." (§13)
     MSG_CACHE_MISS        = 58,  // worker -> scheduler: "<job_id> <hash>\n" (§13)
+    MSG_CHECKPOINT        = 59,
 
     MSG_ERROR             = 90, 
     MSG_OK                = 91   
@@ -98,8 +106,19 @@ typedef enum {
     RESULT_COMPLETED = 0,
     RESULT_FAILED,
     RESULT_CANCELLED,      // worker killed it because the scheduler sent MSG_KILL_JOB (5C)
-    RESULT_PREEMPTED       // worker killed it because the scheduler sent MSG_KILL_JOB PREEMPT
+    RESULT_PREEMPTED,       // worker killed it because the scheduler sent MSG_KILL_JOB PREEMPT
+    RESULT_MIGRATED
 } job_result_t;
+
+static inline const char *osn_result_name(job_result_t r) {
+    switch (r) {
+        case RESULT_COMPLETED: return "COMPLETED";
+        case RESULT_CANCELLED: return "CANCELLED";
+        case RESULT_PREEMPTED: return "PREEMPTED";
+        case RESULT_MIGRATED:  return "MIGRATED";
+        default:               return "FAILED";
+    }
+}
 
 static inline const char *osn_job_state_name(job_state_t s) {
     switch (s) {
