@@ -257,7 +257,11 @@ static void *scheduler_loop_thread(void *arg) {
     pthread_mutex_lock(&g_state_mutex);
     while (g_running) {
         /* Section 8 safety net: any path that finished a job without calling
+<<<<<<< HEAD
          * deps_resolve() itself is caught here. */
+=======
+         * deps_resolve() itself (e.g. future preemption code) is caught here. */
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
         pthread_mutex_unlock(&g_state_mutex);
         deps_resolve();
         cron_tick();          /* Section 12: inject due cron copies (~once a second) */
@@ -449,6 +453,7 @@ static void *scheduler_loop_thread(void *arg) {
                     }
                     pthread_mutex_unlock(&g_state_mutex);
 
+<<<<<<< HEAD
                     if (failed) {
                         log_line("SCHEDULER", "Job %llu RUNNING -> FAILED (unreadable binary '%s')",
                                  (unsigned long long)plan.job_id, plan.src_path);
@@ -460,6 +465,17 @@ static void *scheduler_loop_thread(void *arg) {
                         ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
                         deps_resolve();                         /* Section 8 */
                     }
+=======
+                    log_line("SCHEDULER", "Job %llu RUNNING -> FAILED (unreadable binary '%s')",
+                             (unsigned long long)plan.job_id, plan.src_path);
+                    char ev[256];
+                    snprintf(ev, sizeof ev,
+                             "[Event] Job %llu FAILED. Reason: Could not read binary.\n",
+                             (unsigned long long)plan.job_id);
+                    ct_send_event(plan.username, ev);
+                    ct_finish_log_followers(plan.job_id);  /* end any `logs -f` */
+                    deps_resolve();                         /* Section 8 */
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
 
                     pthread_mutex_lock(&g_state_mutex);
                     cluster_cores = wt_total_live_cores_locked();

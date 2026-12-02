@@ -35,6 +35,22 @@ void jq_init(void) {
     g_jq.next_submit_seq = 1;
 }
 
+<<<<<<< HEAD
+=======
+void jq_destroy(void) {
+    for (size_t i = 0; i < g_jq.job_count; i++) {
+        if (g_jq.jobs[i]) {
+            free(g_jq.jobs[i]->log_buf);
+            free(g_jq.jobs[i]->deps);
+            free(g_jq.jobs[i]);
+        }
+    }
+    free(g_jq.jobs);
+    free(g_jq.queued_ids);
+    memset(&g_jq, 0, sizeof g_jq);
+}
+
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
 sched_job_t *jq_find_locked(uint64_t job_id) {
     if (job_id == 0 || job_id > g_jq.job_count) return NULL;
     return g_jq.jobs[job_id - 1];
@@ -184,6 +200,7 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
     snprintf(job->cmd, sizeof job->cmd, "%s", sp->cmd ? sp->cmd : "");
     job->group_id = sp->group_id > 0 ? sp->group_id : 0;
     job->preemptible = sp->preemptible ? 1 : 0;
+<<<<<<< HEAD
     /* Section 13: identify the program by content, computed before taking the lock. */
     if (sp->transfer && sp->src_path && *sp->src_path) {
         if (hash_file_hex(sp->src_path, job->binary_hash, NULL) != 0) {
@@ -193,6 +210,8 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
         }
         job->has_hash = 1;
     }
+=======
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
     job->submitted_at = now;
     job->queued_at = now;
     job->attempt = 1;
@@ -273,6 +292,22 @@ submit_result_t jq_submit_ex(const submit_spec_t *sp, uint64_t *out_job_id,
     return SUBMIT_OK;
 }
 
+<<<<<<< HEAD
+=======
+/* Milestone 1 entry point, kept so existing callers still compile. */
+submit_result_t jq_submit(int cores, uint64_t ram_mb, int time_sec, int prio,
+                          int gpu, int transfer, const char *username,
+                          const char *src_path, const char *cmd,
+                          uint64_t *out_job_id) {
+    submit_spec_t sp;
+    memset(&sp, 0, sizeof sp);
+    sp.cores = cores; sp.ram_mb = ram_mb; sp.time_sec = time_sec; sp.prio = prio;
+    sp.gpu = gpu; sp.transfer = transfer; sp.username = username;
+    sp.src_path = src_path; sp.cmd = cmd;
+    return jq_submit_ex(&sp, out_job_id, NULL, NULL, 0);
+}
+
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
 size_t jq_status_extra(uint64_t job_id, char *buf, size_t sz) {
     size_t off = 0;
     if (!buf || sz == 0) return 0;
@@ -544,3 +579,29 @@ int jq_get_status(uint64_t job_id, job_state_t *state, int *worker_id,
     pthread_mutex_unlock(&g_state_mutex);
     return 0;
 }
+<<<<<<< HEAD
+=======
+
+int jq_get_logs_snapshot(uint64_t job_id, char **out_buf, size_t *out_len,
+                         job_state_t *out_state) {
+    *out_buf = NULL;
+    *out_len = 0;
+    pthread_mutex_lock(&g_state_mutex);
+    sched_job_t *job = jq_find_locked(job_id);
+    if (!job) {
+        pthread_mutex_unlock(&g_state_mutex);
+        return -1;
+    }
+    if (out_state) *out_state = job->state;
+    if (job->log_len > 0 && job->log_buf) {
+        char *copy = malloc(job->log_len);
+        if (copy) {
+            memcpy(copy, job->log_buf, job->log_len);
+            *out_buf = copy;
+            *out_len = job->log_len;
+        }
+    }
+    pthread_mutex_unlock(&g_state_mutex);
+    return 0;
+}
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6

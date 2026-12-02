@@ -268,6 +268,7 @@ static void render_submit_ack(const char *p, uint32_t len) {
                     if (w > 0 && (size_t)w < sizeof list - lo) lo += (size_t)w;
                     count++;
                 }
+<<<<<<< HEAD
                 printf("[Client] Job submitted (WAITING on Job%s %s).", count == 1 ? "" : "s", list);
             } else if (!strcmp(state, "CANCELLED")) {
                 printf("[Client] Job submitted, but CANCELLED immediately (%s).", info);
@@ -275,6 +276,15 @@ static void render_submit_ack(const char *p, uint32_t len) {
                 printf("[Client] Job submitted.");
             }
             printf(" Job id = %d\n", job);   /* M1/M2 scripts parse "Job id = N" */
+=======
+                printf("[Client] Job submitted (WAITING on Job%s %s).\n", count == 1 ? "" : "s", list);
+            } else if (!strcmp(state, "CANCELLED")) {
+                printf("[Client] Job submitted, but CANCELLED immediately (%s).\n", info);
+            } else {
+                printf("[Client] Job submitted.\n");
+            }
+            printf("[Client] Job ID assigned: %d\n", job);
+>>>>>>> 9825a4baa288f8536ce599bb0e51cab15e860ed6
             break;
         case SUBMIT_QUEUE_FULL:
             printf("Submit rejected: the scheduler queue is FULL (try again later).\n");
